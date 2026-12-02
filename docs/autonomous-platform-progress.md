@@ -2068,3 +2068,11 @@ preservado; mudanças deste checkpoint permanecem nele.
 - **Validação final**:
   - `py -3.13 -m pytest -q tests/test_operational_readiness.py tests/test_context_rehydration.py tests/test_post_spawn_reconciliation.py tests/test_prompt_cache.py tests/test_global_config.py`: **30 passed**.
   - `agentflow check --profile quick`: **passed** (10 testes arquiteturais).
+
+## Checkpoint Versionado `0586571` e Integração `PromptCacheMetrics` — 2026-12-02
+
+- **Checkpoint versionado de referência**: commit `0586571` na branch `feat/intelligent-model-routing-phase-7` (`git diff-tree --no-commit-id --name-only -r 0586571` auditado: zero arquivos `.sqlite3`, `.db`, `.agentflow`, `SystemDrive`, `.env`, `secret`, `credential`, `__pycache__` ou `.pyc`).
+- **Integração AF-ACA-01**: `JournaledOrchestrator._recovery_prefix()` em `src/agentflow/apl/role_orchestration.py` agora aplica `optimize_context_budget(..., max_bytes=self.max_recovery_bytes)` e registra `PromptCacheMetrics` (`prefix_hits`/`prefix_misses`).
+- **Validação final**:
+  - `py -3.13 -m pytest -q tests/test_operational_readiness.py tests/test_context_rehydration.py tests/test_post_spawn_reconciliation.py tests/test_prompt_cache.py tests/test_global_config.py`: **31 passed**.
+  - `agentflow check --profile quick`: **passed** (10 testes arquiteturais).

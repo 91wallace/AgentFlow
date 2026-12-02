@@ -466,3 +466,51 @@ def test_classify_pytest_exit_code_differentiates_config_error_vs_test_failure()
     assert classify_pytest_exit_code(4) == "usage_or_config_error"
     assert classify_pytest_exit_code(5) == "no_tests_collected"
     assert classify_pytest_exit_code(99) == "unknown_error"
+
+
+def test_journaled_orchestrator_records_cache_metrics_and_applies_recovery_budget(tmp_path: Path):
+    from agentflow.apl.role_orchestration import JournaledOrchestrator
+    from agentflow.state.roles import RoleCallJournal, digest
+
+    db_path = tmp_path / "state.sqlite3"
+    roles = ExecutionRoles(
+        orchestrator=RoleBinding("antigravity", "1.5.21", "antigravity", "cli"),
+        executor=RoleBinding("antigravity", "1.5.21", "antigravity", "cli"),
+        reviewer=RoleBinding("antigravity", "1.5.21", "antigravity", "cli"),
+    )
+    with RoleConfigurationStore(db_path) as store:
+        store.request("req-cache", {"objective": "Test cache"})
+        store.configure("req-cache", roles)
+
+    ctx = {
+        "schema_version": 1,
+        "request_id": "req-cache",
+        "generation": 1,
+        "objective": "Test cache",
+        "mandatory_instructions": ["Keep invariants"],
+        "requirements": ["AF-ACA-01"],
+        "plan": {},
+        "acceptance_criteria": ["Must pass"],
+        "tasks": {
+            "completed": [{"task_id": f"t{i}", "status": "done", "payload": "x" * 120} for i in range(4)],
+            "completed_older_ids": [],
+            "pending": [],
+            "active": [],
+        },
+        "prior_decisions": [],
+        "changes": [],
+        "evidence_and_checkpoints": [],
+        "authorizations": {},
+        "shared_context": {"extra": "y" * 200},
+    }
+    ctx["context_digest"] = digest(ctx)
+
+    orch = JournaledOrchestrator(RoleCallJournal(db_path), "req-cache", object(), rehydrated_context=ctx, max_recovery_bytes=450)
+    p1 = orch._recovery_prefix()
+    p2 = orch._recovery_prefix()
+    assert p1 == p2
+    assert "Keep invariants" in p1
+    assert "Must pass" in p1
+    assert orch.cache_metrics.total_calls == 2
+    assert orch.cache_metrics.prefix_misses == 1
+    assert orch.cache_metrics.prefix_hits == 1

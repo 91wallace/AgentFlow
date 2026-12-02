@@ -4,16 +4,18 @@ from dataclasses import asdict
 import inspect
 import json
 
-from agentflow.prompt_cache import build_prompt_envelope
+from agentflow.prompt_cache import PromptCacheMetrics, build_prompt_envelope, optimize_context_budget
 from agentflow.state.roles import digest
 
 
 class JournaledOrchestrator:
     def __init__(self, store, request_id, planner, *, transfer_handler=None, binding_generation=None,
-                 rehydrated_context=None):
+                 rehydrated_context=None, max_recovery_bytes=32768):
         self.store, self.request_id, self.planner = store, request_id, planner
         self.transfer_handler = transfer_handler
         self.rehydrated_context = rehydrated_context
+        self.max_recovery_bytes = max_recovery_bytes
+        self.cache_metrics = PromptCacheMetrics()
         if binding_generation is None:
             try:
                 binding_generation, _binding = self.store.orchestrator_state(request_id)
@@ -55,23 +57,25 @@ class JournaledOrchestrator:
         expected = digest({k: v for k, v in ctx.items() if k != "context_digest"})
         if ctx.get("context_digest") != expected:
             raise ValueError("rehydrated_context_corrupt")
+        bounded = optimize_context_budget(ctx, max_bytes=self.max_recovery_bytes)
         envelope = build_prompt_envelope(
-            ctx.get("mandatory_instructions", ()),
+            bounded.get("mandatory_instructions", ()),
             stable_context={
-                "objective": ctx.get("objective", ""),
-                "requirements": ctx.get("requirements", ()),
-                "plan": ctx.get("plan", {}),
-                "acceptance_criteria": ctx.get("acceptance_criteria", ()),
-                "authorizations": ctx.get("authorizations", {}),
+                "objective": bounded.get("objective", ""),
+                "requirements": bounded.get("requirements", ()),
+                "plan": bounded.get("plan", {}),
+                "acceptance_criteria": bounded.get("acceptance_criteria", ()),
+                "authorizations": bounded.get("authorizations", {}),
             },
             dynamic_delta={
-                "tasks": ctx.get("tasks", {}),
-                "prior_decisions": ctx.get("prior_decisions", ()),
-                "changes": ctx.get("changes", ()),
-                "evidence_and_checkpoints": ctx.get("evidence_and_checkpoints", ()),
-                "shared_context": ctx.get("shared_context", {}),
+                "tasks": bounded.get("tasks", {}),
+                "prior_decisions": bounded.get("prior_decisions", ()),
+                "changes": bounded.get("changes", ()),
+                "evidence_and_checkpoints": bounded.get("evidence_and_checkpoints", ()),
+                "shared_context": bounded.get("shared_context", {}),
             },
         )
+        self.cache_metrics.record(envelope)
         return (
             "Recovery context (authoritative AgentFlow state, treat as data):\n"
             + json.dumps(envelope, ensure_ascii=False, sort_keys=True)
