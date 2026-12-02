@@ -118,7 +118,7 @@ def test_catalog_and_routing_audit_are_immutable_preview_records(tmp_path):
             store.record_routing_decision("decision-2", "sample", proposal.plan_revision_id,
                 "first", classification, catalog_digest, policy_digest, decision, {"policy": "changed"}, budget_snapshot)
         stored = store.db.execute("SELECT decision_json FROM routing_decisions WHERE decision_id='decision-1'").fetchone()[0]
-        assert '"dispatch_allowed":false' in stored
+        assert '"execution_authorized":false' in stored
         assert store.db.execute("SELECT policy_snapshot_json FROM routing_decisions WHERE decision_id='decision-1'").fetchone()[0] == '{"policy":"v1"}'
         spec_snapshot, spec_digest = store.db.execute("SELECT specification_snapshot_json,specification_digest FROM routing_decisions WHERE decision_id='decision-1'").fetchone()
         assert digest(json.loads(spec_snapshot)) == spec_digest
@@ -225,7 +225,8 @@ def test_model_routing_is_deterministic_preview_and_rejects_unknown_capabilities
     result = evaluate_routing(classification, policy, models)
     assert (result.provider_id, result.model_id) == ("provider-z", "model-z")
     assert result.status == "proposal"
-    assert result.authorization_required and not result.dispatch_allowed
+    assert result.authorization_required and not result.selection_authorized
+    assert result.as_snapshot()["execution_authorized"] is False
     assert result.budget_status == "estimated"
 
 

@@ -1,4 +1,4 @@
-"""Versioned, inert schema for the future model-routing phase."""
+"""Versioned model-routing policy schema with explicit execution allowlists."""
 
 from dataclasses import asdict, dataclass
 import re
@@ -17,7 +17,7 @@ _FAILURE_CLASSES = {"environment", "authentication", "quota", "infrastructure",
 
 @dataclass(frozen=True)
 class ModelRoutingPolicy:
-    """Declarative future policy. F6 intentionally exposes no evaluation method."""
+    """Versioned policy consumed by the runtime's conservative router."""
 
     policy_id: str
     schema_version: int
@@ -31,6 +31,7 @@ class ModelRoutingPolicy:
     max_cost: str | None
     currency: str | None
     authorization_required: bool
+    authorized_alternatives: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not _ID.fullmatch(self.policy_id) or self.schema_version != 1:
@@ -60,6 +61,12 @@ class ModelRoutingPolicy:
             raise ExecutionError("classe de falha duplicada")
         if len(set(self.escalation_evidence_ids)) != len(self.escalation_evidence_ids):
             raise ExecutionError("ID de evidência duplicado")
+        if len(set(self.authorized_alternatives)) != len(self.authorized_alternatives):
+            raise ExecutionError("alternative binding duplicado")
+        for pair in self.authorized_alternatives:
+            if (not isinstance(pair, tuple) or len(pair) != 2
+                    or any(not isinstance(value, str) or not _ID.fullmatch(value) for value in pair)):
+                raise ExecutionError("alternative binding inválido")
 
     @property
     def executable(self) -> bool:
@@ -86,7 +93,8 @@ def parse_model_routing_policy_toml(source: str) -> ModelRoutingPolicy:
     raw = root["policy"]
     allowed = {"id", "enabled", "required_capabilities", "excluded_failure_classes",
                "escalation_evidence_ids", "max_attempts", "max_tokens",
-               "max_latency_seconds", "max_cost", "currency", "authorization_required"}
+               "max_latency_seconds", "max_cost", "currency", "authorization_required",
+               "authorized_alternatives"}
     required = {"id", "enabled", "required_capabilities", "excluded_failure_classes",
                 "escalation_evidence_ids", "max_attempts", "authorization_required"}
     if not isinstance(raw, dict) or raw.keys() - allowed or required - raw.keys():
@@ -94,6 +102,11 @@ def parse_model_routing_policy_toml(source: str) -> ModelRoutingPolicy:
     for key in ("required_capabilities", "excluded_failure_classes", "escalation_evidence_ids"):
         if not isinstance(raw[key], list) or any(type(value) is not str for value in raw[key]):
             raise ExecutionError(f"{key} deve ser lista de strings")
+    alternatives = raw.get("authorized_alternatives", [])
+    if (not isinstance(alternatives, list) or len(alternatives) > 100
+            or any(not isinstance(item, list) or len(item) != 2
+                   or any(type(value) is not str for value in item) for item in alternatives)):
+        raise ExecutionError("authorized_alternatives deve conter pares provider/model")
     for key in ("max_tokens", "max_latency_seconds"):
         if key in raw and type(raw[key]) is not int:
             raise ExecutionError(f"{key} deve ser inteiro")
@@ -107,4 +120,5 @@ def parse_model_routing_policy_toml(source: str) -> ModelRoutingPolicy:
         raw["id"], 1, raw["enabled"], tuple(raw["required_capabilities"]),
         tuple(raw["excluded_failure_classes"]), tuple(raw["escalation_evidence_ids"]),
         raw["max_attempts"], raw.get("max_tokens"), raw.get("max_latency_seconds"),
-        raw.get("max_cost"), raw.get("currency"), raw["authorization_required"])
+        raw.get("max_cost"), raw.get("currency"), raw["authorization_required"],
+        tuple(tuple(item) for item in alternatives))

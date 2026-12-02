@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import os
+import re
 from pathlib import Path
 import tempfile
 import tomllib
@@ -19,6 +20,37 @@ class GlobalConfigError(ConfigError):
 CURRENT_SCHEMA_VERSION = 1
 SUBAGENT_ROLES = ("development", "research", "code_analysis", "testing", "documentation")
 FORBIDDEN_SECRET_KEYS = frozenset({"api_key", "apikey", "token", "secret", "password", "passwd", "auth_token"})
+
+
+def parse_role_spec(spec: str) -> dict[str, str]:
+    """Parse 'agent' or 'agent:provider/model' into role selection fields."""
+    text = spec.strip()
+    if not text:
+        raise GlobalConfigError("especificação de papel vazia")
+    if ":" not in text:
+        if text not in AGENTS and text != "same":
+            raise GlobalConfigError(f"agente desconhecido em roles: {text!r}")
+        return {"agent": text, "provider": "", "model": ""}
+    agent, rest = text.split(":", 1)
+    if agent not in AGENTS:
+        raise GlobalConfigError(f"agente desconhecido em roles: {agent!r}")
+    if "/" not in rest:
+        raise GlobalConfigError(f"especificação de papel deve usar 'agent:provider/model': {spec!r}")
+    provider, model = rest.split("/", 1)
+    if not provider.strip() or not model.strip():
+        raise GlobalConfigError(f"provider/model inválido em roles: {spec!r}")
+    return {"agent": agent, "provider": provider.strip(), "model": model.strip()}
+
+
+def parse_alternative_spec(spec: str) -> tuple[str, str]:
+    """Parse 'provider/model' into an authorized transfer alternative pair."""
+    text = spec.strip()
+    if "/" not in text:
+        raise GlobalConfigError(f"alternativa autorizada deve usar 'provider/model': {spec!r}")
+    provider, model = text.split("/", 1)
+    if not provider.strip() or not model.strip():
+        raise GlobalConfigError(f"alternativa autorizada inválida: {spec!r}")
+    return (provider.strip(), model.strip())
 
 
 def global_config_path() -> Path:
@@ -62,6 +94,9 @@ class GlobalConfig:
     fallback_policy: str = "none"
     fallback_models: list[str] = field(default_factory=list)
     execution_preferences: dict[str, Any] = field(default_factory=lambda: {"auto_discover": True})
+    inference_gateway: dict[str, Any] = field(default_factory=dict)
+    model_routing: dict[str, Any] = field(default_factory=dict)
+    roles: dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
         if self.schema_version != CURRENT_SCHEMA_VERSION:
@@ -82,6 +117,91 @@ class GlobalConfig:
             self.adversarial.validate(allow_empty=True)
         if self.fallback_policy not in ("none", "ordered", "same-provider"):
             raise GlobalConfigError(f"política de fallback inválida: {self.fallback_policy!r}")
+        gateway = self.inference_gateway
+        if not isinstance(gateway, dict):
+            raise GlobalConfigError("inference_gateway deve ser uma tabela")
+        if gateway:
+            allowed = {"enabled", "provider", "model", "endpoint", "api_key_env", "timeout_seconds", "adapter"}
+            if set(gateway) - allowed:
+                raise GlobalConfigError("opção desconhecida em inference_gateway")
+            if type(gateway.get("enabled", True)) is not bool:
+                raise GlobalConfigError("inference_gateway.enabled deve ser boolean")
+            if gateway.get("enabled", True):
+                if type(gateway.get("timeout_seconds", 60)) not in (int, float) or gateway.get("timeout_seconds", 60) <= 0:
+                    raise GlobalConfigError("inference_gateway.timeout_seconds deve ser positivo")
+                if gateway.get("provider") == "cli":
+                    if gateway.get("adapter") not in {"codex", "antigravity"}:
+                        raise GlobalConfigError("gateway CLI requer adapter codex ou antigravity")
+                    if gateway.get("endpoint") or gateway.get("api_key_env"):
+                        raise GlobalConfigError("gateway CLI não aceita endpoint nem api_key_env")
+                elif gateway.get("provider") == "openai_compatible":
+                    if not all(isinstance(gateway.get(key), str) and gateway[key].strip()
+                               for key in ("model", "endpoint", "api_key_env")) or gateway.get("adapter"):
+                        raise GlobalConfigError("gateway API requer model, endpoint e api_key_env")
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", gateway["api_key_env"]):
+                        raise GlobalConfigError("inference_gateway.api_key_env inválido")
+                    from urllib.parse import urlsplit
+                    endpoint = urlsplit(gateway["endpoint"])
+                    if endpoint.scheme not in {"http", "https"} or not endpoint.netloc or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
+                        raise GlobalConfigError("inference_gateway.endpoint inválido")
+                else:
+                    raise GlobalConfigError("provider de inference_gateway inválido")
+        routing = self.model_routing
+        if not isinstance(routing, dict):
+            raise GlobalConfigError("model_routing deve ser uma tabela")
+        if routing:
+            allowed_routing = {"enabled", "id", "max_attempts", "required_capabilities",
+                               "excluded_failure_classes", "escalation_evidence_ids",
+                               "max_tokens", "max_latency_seconds", "max_cost", "currency",
+                               "authorization_required", "authorized_alternatives"}
+            if set(routing) - allowed_routing:
+                raise GlobalConfigError("opção desconhecida em model_routing")
+            from .agents.routing_policy import ModelRoutingPolicy
+            from .agents.contracts import ExecutionError
+            try:
+                ModelRoutingPolicy(
+                    str(routing.get("id", "runtime-routing")), 1,
+                    routing.get("enabled", False),
+                    tuple(routing.get("required_capabilities", ())),
+                    tuple(routing.get("excluded_failure_classes", ())),
+                    tuple(routing.get("escalation_evidence_ids", ())),
+                    routing.get("max_attempts", 1), routing.get("max_tokens"),
+                    routing.get("max_latency_seconds"), routing.get("max_cost"),
+                    routing.get("currency"), routing.get("authorization_required", True),
+                    tuple(tuple(pair) for pair in routing.get("authorized_alternatives", ())))
+            except (TypeError, ValueError, ExecutionError) as exc:
+                raise GlobalConfigError(f"model_routing inválido: {exc}") from exc
+        for name in ("skill_paths", "mcp_servers", "external_tools"):
+            values = self.execution_preferences.get(name, [])
+            if (not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() or "\x00" in v for v in values)
+                    or len(set(values)) != len(values)):
+                raise GlobalConfigError(f"fonte de capacidades inválida: {name}")
+        commands = self.execution_preferences.get("mcp_commands", {})
+        if (not isinstance(commands, dict)
+                or any(not isinstance(name, str) or not name.strip()
+                       or not isinstance(parts, list) or not parts
+                       or any(not isinstance(part, str) or not part.strip() or "\x00" in part for part in parts)
+                       for name, parts in commands.items())):
+            raise GlobalConfigError("comandos MCP inválidos")
+        roles_cfg = self.roles
+        if not isinstance(roles_cfg, dict):
+            raise GlobalConfigError("roles deve ser uma tabela")
+        if roles_cfg:
+            allowed_roles = {"orchestrator", "executor", "reviewer", "authorized_alternatives"}
+            if set(roles_cfg) - allowed_roles:
+                raise GlobalConfigError("opção desconhecida em roles")
+            for role_key in ("orchestrator", "executor", "reviewer"):
+                if role_key in roles_cfg:
+                    spec = roles_cfg[role_key]
+                    if not isinstance(spec, str) or not spec.strip():
+                        raise GlobalConfigError(f"roles.{role_key} deve ser string não vazia")
+                    parse_role_spec(spec)
+            if "authorized_alternatives" in roles_cfg:
+                alts = roles_cfg["authorized_alternatives"]
+                if not isinstance(alts, list) or any(not isinstance(a, str) for a in alts):
+                    raise GlobalConfigError("roles.authorized_alternatives deve ser lista de strings")
+                for alt in alts:
+                    parse_alternative_spec(alt)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -103,6 +223,8 @@ class GlobalConfig:
                 "models": list(self.fallback_models),
             },
             "preferences": dict(self.execution_preferences),
+            "inference_gateway": dict(self.inference_gateway),
+            "model_routing": dict(self.model_routing),
         }
 
 
@@ -157,6 +279,57 @@ def _serialize_toml(cfg: GlobalConfig) -> str:
     lines.append("[preferences]")
     auto_disc = cfg.execution_preferences.get("auto_discover", True)
     lines.append(f"auto_discover = {'true' if auto_disc else 'false'}")
+    for name in ("skill_paths", "mcp_servers", "external_tools"):
+        values = cfg.execution_preferences.get(name, [])
+        lines.append(f"{name} = [{', '.join(_toml_quote(value) for value in values)}]")
+    commands = cfg.execution_preferences.get("mcp_commands", {})
+    if commands:
+        lines.append("")
+        lines.append("[preferences.mcp_commands]")
+        for name, parts in sorted(commands.items()):
+            lines.append(f"{_toml_quote(name)} = [{', '.join(_toml_quote(part) for part in parts)}]")
+    if cfg.inference_gateway:
+        lines.append("")
+        lines.append("[inference_gateway]")
+        for key, value in cfg.inference_gateway.items():
+            if isinstance(value, bool):
+                rendered = "true" if value else "false"
+            elif isinstance(value, (int, float)):
+                rendered = str(value)
+            elif isinstance(value, str):
+                rendered = _toml_quote(value)
+            else:
+                raise GlobalConfigError("valor inválido em inference_gateway")
+            lines.append(f"{key} = {rendered}")
+    if cfg.model_routing:
+        lines.append("")
+        lines.append("[model_routing]")
+        for key, value in cfg.model_routing.items():
+            if isinstance(value, bool):
+                rendered = "true" if value else "false"
+            elif isinstance(value, int):
+                rendered = str(value)
+            elif isinstance(value, str):
+                rendered = _toml_quote(value)
+            elif isinstance(value, (list, tuple)):
+                if value and isinstance(value[0], (list, tuple)):
+                    rendered = "[" + ", ".join("[" + ", ".join(_toml_quote(str(part)) for part in pair) + "]" for pair in value) + "]"
+                else:
+                    rendered = "[" + ", ".join(_toml_quote(str(item)) for item in value) + "]"
+            elif value is None:
+                continue
+            else:
+                raise GlobalConfigError("valor inválido em model_routing")
+            lines.append(f"{key} = {rendered}")
+    if cfg.roles:
+        lines.extend(["", "[roles]"])
+        for role_key in ("orchestrator", "executor", "reviewer"):
+            if role_key in cfg.roles:
+                lines.append(f"{role_key} = {_toml_quote(str(cfg.roles[role_key]))}")
+        if "authorized_alternatives" in cfg.roles:
+            alts = cfg.roles["authorized_alternatives"]
+            rendered = "[" + ", ".join(_toml_quote(str(a)) for a in alts) + "]"
+            lines.append(f"authorized_alternatives = {rendered}")
     lines.append("")
     return "\n".join(lines)
 
@@ -195,7 +368,10 @@ def load_global_config(path: Path | None = None) -> GlobalConfig | None:
     fb = raw.get("fallback", {})
     prefs = raw.get("preferences", {})
     subagents_raw = raw.get("subagents", {})
-    if not all(isinstance(x, dict) for x in (orch, workers, w_def, adv, fb, prefs, subagents_raw)):
+    gateway = raw.get("inference_gateway", {})
+    routing = raw.get("model_routing", {})
+    roles_cfg = raw.get("roles", {})
+    if not all(isinstance(x, dict) for x in (orch, workers, w_def, adv, fb, prefs, subagents_raw, gateway, routing, roles_cfg)):
         raise GlobalConfigError("estrutura inválida na configuração global")
     subagents = {
         k: RoleModelConfig(
@@ -231,6 +407,9 @@ def load_global_config(path: Path | None = None) -> GlobalConfig | None:
         fallback_policy=str(fb.get("policy", "none")),
         fallback_models=[str(m) for m in fb.get("models", [])],
         execution_preferences=dict(prefs) if prefs else {"auto_discover": True},
+        inference_gateway=dict(gateway),
+        model_routing=dict(routing),
+        roles=dict(roles_cfg),
     )
     cfg.validate()
     return cfg

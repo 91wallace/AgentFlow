@@ -13,15 +13,26 @@ from agentflow.agents.contracts import (AgentAvailability, AgentCapabilities, Ag
 from agentflow.agents.discovery import AgentDiscovery
 from agentflow.agents.factory import SelectedAdapter
 from agentflow.agents.registry import AdapterDescriptor, AgentRegistry
-from agentflow.agents.roles import ExecutionRoles
+from agentflow.agents.roles import ExecutionRoles, RoleBinding
+from agentflow.agents.selection import ModelSelectionRequest
+from agentflow.apl.failure_recovery import (EffectState, FailureDiagnosis, FailureKind,
+    IntelligentFailureRecoveryPolicy, Recoverability, RecoveryContext)
 from agentflow.apl.role_selection import binding_for, validate_roles
 from agentflow.apl.role_orchestration import JournaledOrchestrator
+from agentflow.apl.codex_planner import CodexCLIPlannerAdapter
+from agentflow.apl.contracts import JobProposal, ExecutionOutcome
 from agentflow.config import AgentChoice
 from agentflow.role_cli import choose_roles
 from agentflow.state.contracts import ConflictError
 from agentflow.state.roles import RoleConfigurationStore, RoleCallJournal, roles_for_cycle
 from agentflow.state.execution import ExecutionStore
 from test_apl_initial_planning import workspace as uncommitted_workspace, proposed
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(600, 600), (1800, 1800), (7200, 1800)])
+def test_goldfish_review_timeout_honors_configured_budget(configured, expected):
+    policy = type("ReviewBudget", (), {"max_seconds": configured})()
+    assert cli._review_timeout_seconds(policy) == expected
 
 
 def workspace(tmp_path):
@@ -149,6 +160,22 @@ def test_journal_reuses_result_and_never_reissues_ambiguous_model_call(tmp_path)
         journal.call("request", "planning", {"input": 2}, lambda: pytest.fail("replayed"))
 
 
+def test_role_call_journal_reuses_only_exact_completed_plan_decision(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    envelope = {"objective": "approved", "spec_digest": "spec", "tasks_digest": "tasks",
+                "tasks": [{"id": "one", "depends_on": []}]}
+    with RoleConfigurationStore(path) as store:
+        store.request("accepted-plan", {})
+        store.configure("accepted-plan", configuration())
+        store.call("accepted-plan", "provided_plan", envelope,
+                   lambda: {"schema_version": 1, "decision": "CONTINUE", "reason": "approved"})
+    journal = RoleCallJournal(path)
+    assert journal.completed_call("accepted-plan", "provided_plan", envelope)["decision"] == "CONTINUE"
+    assert journal.completed_call_for_input("provided_plan", envelope)[1]["decision"] == "CONTINUE"
+    assert journal.completed_call("accepted-plan", "provided_plan", {**envelope, "tasks_digest": "changed"}) is None
+    assert journal.completed_call("unknown-request", "provided_plan", envelope) is None
+
+
 def test_noninteractive_start_waits_without_planner_or_executor(tmp_path, monkeypatch, capsys):
     root = workspace(tmp_path)
     registry = AgentRegistry()
@@ -161,7 +188,8 @@ def test_noninteractive_start_waits_without_planner_or_executor(tmp_path, monkey
         assert store.db.execute("SELECT COUNT(*) FROM role_calls").fetchone()[0] == 0
 
 
-def fake_registry(plan_data, trace, *, decision="CONTINUE", executor_pass=True):
+def fake_registry(plan_data, trace, *, decision="CONTINUE", executor_pass=True,
+                  foreign_write=False):
     class Native:
         api_version = "1"
         def __init__(self, agent):
@@ -194,6 +222,10 @@ def fake_registry(plan_data, trace, *, decision="CONTINUE", executor_pass=True):
                     "print(" + repr(json.dumps(event)) + ")")
                 if not executor_pass:
                     program = program.replace("assert True", "assert False")
+            if foreign_write and request.task_id == "implementation":
+                side_effect = ("Path('%SystemDrive%/ProgramData/Microsoft/Windows/Caches').mkdir(parents=True, exist_ok=True); "
+                               "Path('%SystemDrive%/ProgramData/Microsoft/Windows/Caches/cache.db').write_bytes(b'cache'); ")
+                program = program.replace("print(", side_effect + "print(", 1)
             return ProcessSpec(self.executable, ("-c", program), request.workspace, request.instruction,
                                (("AGENTFLOW_MANAGED_EXECUTION", "1"),), self.agent, "1.0.0", "unknown", "unknown")
         def interpret(self, result):
@@ -407,3 +439,168 @@ def test_completed_decisions_consume_time_and_cache_does_not_charge_model_twice(
     assert journal.completed_decision_seconds("request") == consumed
     with pytest.raises(ValueError, match="time_limit"):
         orchestrator.observe_result(*arguments, remaining_seconds=0)
+
+
+def test_rejected_initial_plan_attempt_is_persisted_without_private_response(tmp_path):
+    from types import SimpleNamespace
+    path = tmp_path / "state.sqlite3"
+    journal = RoleCallJournal(path)
+    with RoleConfigurationStore(path) as store:
+        store.request("planning", {"objective": "safe test objective"})
+        store.configure("planning", configuration())
+
+    class RepairPlanner:
+        def plan_initial(self, context, *, record_rejected):
+            record_rejected(1, "a" * 64, "initial_plan_task_scope_invalid",
+                            (), True)
+            return {"decision": "CONTINUE", "reason": "valid plan omitted in journal test"}
+
+    context = SimpleNamespace(to_mapping=lambda: {"objective": "safe test objective"})
+    orchestrator = JournaledOrchestrator(journal, "planning", RepairPlanner())
+    result = orchestrator.plan_initial(context)
+    assert result["decision"] == "CONTINUE"
+    with RoleConfigurationStore(path) as store:
+        rows = store.db.execute(
+            "SELECT c.kind,r.result_json FROM role_calls c JOIN role_call_results r USING(call_id) "
+            "WHERE c.request_id=? ORDER BY c.created_at", ("planning",)).fetchall()
+    assert any(kind == "initial_plan_validation_attempt_1" for kind, _ in rows)
+    rejected = next(json.loads(result_json) for kind, result_json in rows
+                    if kind == "initial_plan_validation_attempt_1")
+    assert rejected["status"] == "rejected"
+    assert rejected["response_sha256"] == "sha256:" + "a" * 64
+    assert rejected["validation_error"] == "initial_plan_task_scope_invalid"
+    assert "private" not in json.dumps(rejected).lower()
+
+
+def test_orchestrator_transfer_fences_old_binding_and_preserves_same_request(tmp_path):
+    path = tmp_path / "transfer.sqlite3"
+    request_id = "same-apl-run"
+    policy_digest = "sha256:" + "a" * 64
+    with RoleConfigurationStore(path) as store:
+        store.request(request_id, {"objective": "continue existing task",
+            "orchestrator_transfer_policy": {"enabled": True, "policy_digest": policy_digest,
+                "max_attempts": 2,
+                "authorized_alternatives": [["google-antigravity", "gemini-4-carbon-high"]]}})
+        initial = binding_for(report("codex"))
+        reviewer = binding_for(report("gemini"))
+        store.configure(request_id, ExecutionRoles(initial, reviewer, reviewer))
+    journal = RoleCallJournal(path)
+    payload = {"objective": "continue existing task", "accepted_plan_digest": "sha256:" + "b" * 64}
+    with pytest.raises(RuntimeError, match="quota") as failed:
+        journal.call(request_id, "initial_plan", payload,
+                     lambda: (_ for _ in ()).throw(RuntimeError("simulated quota exhausted")),
+                     authority_generation=0)
+    source_call_id = failed.value.agentflow_call_id
+    diagnosis = FailureDiagnosis(FailureKind.TRANSIENT, Recoverability.POTENTIALLY_RECOVERABLE,
+        EffectState.NO_EFFECT_PROVEN, "provider.quota", evidence_refs=("sha256:" + "c" * 64,),
+        recommended_strategy_id="antigravity", progress_key=source_call_id)
+    recovery = RecoveryContext(diagnosis, "codex", "antigravity", ("antigravity",), 1, 1, 0, True)
+    decision = IntelligentFailureRecoveryPolicy().decide(recovery)
+    target = RoleBinding("antigravity", "1.5.21", str(Path(sys.executable).resolve()), "1",
+        ModelSelectionRequest("antigravity", "google-antigravity", "gemini-4-carbon-high", "execution-role"),
+        "available", "null", "test", "authorized_alternative", policy_digest)
+    with RoleConfigurationStore(path) as store:
+        generation = store.transfer_orchestrator(request_id, target, expected_generation=0,
+            source_call_id=source_call_id,
+            diagnosis={"failure_signature": diagnosis.failure_signature,
+                       "evidence_refs": list(diagnosis.evidence_refs)},
+            recovery_decision={"retry": decision.retry, "safe": decision.safe,
+                "authorized": decision.authorized, "strategy_id": decision.strategy_id,
+                "effect_state": diagnosis.effect_state.value},
+            context_digest="sha256:" + "d" * 64)
+        active_generation, active_binding = store.orchestrator_state(request_id)
+        assert generation == active_generation == 1
+        assert active_binding == target
+        assert store.configuration(request_id).orchestrator.agent_id == "codex"
+        assert store.effective_configuration(request_id) == replace(
+            store.configuration(request_id), orchestrator=target)
+    assert journal.call(request_id, "initial_plan", payload,
+                        lambda: {"plan": "continued"}, authority_generation=1) == {"plan": "continued"}
+    with RoleConfigurationStore(path) as store:
+        rows = store.db.execute("SELECT COUNT(*) FROM role_calls WHERE request_id=? AND kind='initial_plan'",
+                                (request_id,)).fetchone()[0]
+        assert rows == 2  # one failed Codex inference and one new Antigravity inference
+        assert store.db.execute("SELECT COUNT(*) FROM role_call_results").fetchone()[0] == 1
+        with pytest.raises(ConflictError, match="fenced"):
+            store.transfer_orchestrator(request_id, target, expected_generation=0,
+                source_call_id=source_call_id,
+                diagnosis={"failure_signature": diagnosis.failure_signature,
+                           "evidence_refs": list(diagnosis.evidence_refs)},
+                recovery_decision={"retry": decision.retry, "safe": decision.safe,
+                    "authorized": decision.authorized, "strategy_id": decision.strategy_id,
+                    "effect_state": diagnosis.effect_state.value},
+                context_digest="sha256:" + "d" * 64)
+
+
+def test_journaled_orchestrator_recovers_same_result_decision_without_redispatch(tmp_path):
+    path = tmp_path / "same-run-transfer.sqlite3"
+    request_id = "cycle-same-run"
+    policy_digest = "sha256:" + "e" * 64
+    with RoleConfigurationStore(path) as store:
+        store.request(request_id, {"objective": "complete accepted task",
+            "orchestrator_transfer_policy": {"enabled": True, "policy_digest": policy_digest,
+                "max_attempts": 2,
+                "authorized_alternatives": [["google-antigravity", "gemini-4-carbon-high"]]}})
+        base = binding_for(report("codex"))
+        reviewer = binding_for(report("gemini"))
+        store.configure(request_id, ExecutionRoles(base, reviewer, reviewer))
+    journal = RoleCallJournal(path)
+    quota_error = CodexCLIPlannerAdapter.RateLimitObserved("sha256:" + "f" * 64)
+
+    class CodexPlanner:
+        def __init__(self):
+            self.calls = 0
+        def invoke_structured(self, *_args):
+            self.calls += 1
+            raise quota_error
+
+    class AntigravityPlanner:
+        def __init__(self):
+            self.calls = 0
+        def invoke_structured(self, *_args):
+            self.calls += 1
+            return {"schema_version": 1, "decision": "CONTINUE", "reason": "prior outcome preserved"}
+
+    target = RoleBinding("antigravity", "1.5.21", str(Path(sys.executable).resolve()), "1",
+        ModelSelectionRequest("antigravity", "google-antigravity", "gemini-4-carbon-high", "execution-role"),
+        "available", "null", "test", "authorized_alternative", policy_digest)
+    codex, antigravity = CodexPlanner(), AntigravityPlanner()
+    recovery_inputs = []
+
+    def transfer(error, call_id, generation, kind, payload):
+        assert isinstance(error, CodexCLIPlannerAdapter.RateLimitObserved)
+        assert kind == "result_decision" and payload["cycle_id"] == request_id
+        diagnosis = FailureDiagnosis(FailureKind.TRANSIENT, Recoverability.POTENTIALLY_RECOVERABLE,
+            EffectState.NO_EFFECT_PROVEN, "provider.quota", evidence_refs=(error.evidence_ref,),
+            recommended_strategy_id="antigravity", progress_key=call_id)
+        recovery = RecoveryContext(diagnosis, "codex", "antigravity", ("antigravity",),
+                                  generation + 1, 1, 0, True)
+        decision = IntelligentFailureRecoveryPolicy().decide(recovery)
+        recovery_inputs.append((call_id, payload["outcome"]))
+        journal.transfer_orchestrator(request_id, target, expected_generation=generation,
+            source_call_id=call_id,
+            diagnosis={"failure_signature": diagnosis.failure_signature,
+                       "evidence_refs": list(diagnosis.evidence_refs)},
+            recovery_decision={"retry": decision.retry, "safe": decision.safe,
+                "authorized": decision.authorized, "strategy_id": decision.strategy_id,
+                "effect_state": diagnosis.effect_state.value},
+            context_digest="sha256:" + "1" * 64)
+        return antigravity
+
+    orchestrator = JournaledOrchestrator(journal, request_id, codex, transfer_handler=transfer)
+    job = JobProposal("completed-task", "implemented already", (), ("src/example.py",), ("implemented",))
+    outcome = ExecutionOutcome("succeeded", "already checkpointed", progress_key="checkpoint-1")
+    answer = orchestrator.observe_result(request_id, job, outcome, task_status="verified")
+    assert answer["decision"] == "CONTINUE"
+    assert codex.calls == antigravity.calls == 1
+    assert len(recovery_inputs) == 1
+    assert recovery_inputs[0][1]["status"] == "succeeded"
+    assert orchestrator.binding_generation == 1
+    assert journal.orchestrator_state(request_id)[1] == target
+    with RoleConfigurationStore(path) as store:
+        assert store.configuration(request_id).orchestrator.agent_id == "codex"
+        assert store.db.execute("SELECT COUNT(*) FROM role_calls WHERE kind='result_decision'").fetchone()[0] == 2
+        assert store.db.execute("SELECT COUNT(*) FROM role_call_results").fetchone()[0] == 1
+    stale = JournaledOrchestrator(journal, request_id, codex, binding_generation=0)
+    with pytest.raises(ConflictError, match="fenced"):
+        stale._call("result_decision", {"cycle_id": request_id}, lambda: pytest.fail("stale orchestrator dispatched"))

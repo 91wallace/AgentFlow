@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from agentflow.git.change_tracker import GitChangeTracker
+from agentflow.git.change_tracker import GitChangeTracker, OperationalWorkspace
 from agentflow.git.contracts import GitConflict
 from agentflow.git.provider import GitLocalProvider
 from agentflow.review.context import build_packet
@@ -184,6 +184,20 @@ def test_ignored_source_cannot_escape_scope_review(tmp_path):
     assert (root / "ignored.py").read_text() == "user content\n"
 
 
+def test_generated_egg_info_is_operational_while_ignored_source_still_blocks(tmp_path):
+    root = repository(tmp_path / "repo")
+    (root / ".gitignore").write_text("*.egg-info/\nignored.py\n")
+    metadata = root / "src" / "agentflow.egg-info"
+    metadata.mkdir(parents=True)
+    (metadata / "PKG-INFO").write_text("generated package metadata\n")
+    (root / "ignored.py").write_text("user source\n")
+    with GitLocalProvider() as provider:
+        tracker = GitChangeTracker(provider, root)
+        tracker.check_scope(("src",))
+        with pytest.raises(GitConflict, match="ignored_source"):
+            tracker.check_scope(("ignored.py",))
+
+
 def test_tracker_coordinates_with_existing_repository_lock(tmp_path):
     import hashlib
     root = repository(tmp_path / "repo")
@@ -194,3 +208,130 @@ def test_tracker_coordinates_with_existing_repository_lock(tmp_path):
             with pytest.raises(GitConflict, match="ocupado"):
                 with GitChangeTracker(provider, root).lock("review-operation"):
                     pytest.fail("parallel writer was admitted")
+
+
+def test_operational_workspace_publishes_only_reviewed_delta_without_touching_source_index(tmp_path):
+    root = repository(tmp_path / "repo")
+    (root / "gone.txt").write_text("original deletion\n")
+    git(root, "add", "gone.txt")
+    git(root, "commit", "-qm", "add deletion fixture")
+    (root / "tracked.txt").write_text("staged preexisting\n")
+    git(root, "add", "tracked.txt")
+    (root / "tracked.txt").write_text("effective unstaged preexisting\n")
+    (root / "new.txt").write_text("preexisting new file\n")
+    (root / "gone.txt").unlink()
+    scope = ("tracked.txt", "new.txt", "gone.txt")
+    index = (root / ".git" / "index").read_bytes()
+    head = git(root, "rev-parse", "HEAD").strip()
+    with GitLocalProvider() as provider:
+        source = GitChangeTracker(provider, root)
+        baseline = OperationalWorkspace(source,
+            root / ".agentflow" / "operational-workspaces" / "cycle-test" / "workspace",
+            "cycle-test")
+        before = baseline.prepare(scope)
+        before = baseline.capture()
+        assert before["dirty"] == []
+        assert (baseline.path / "tracked.txt").read_text() == "effective unstaged preexisting\n"
+        assert (baseline.path / "new.txt").read_text() == "preexisting new file\n"
+        assert not (baseline.path / "gone.txt").exists()
+        assert (root / "tracked.txt").read_text() == "effective unstaged preexisting\n"
+        (baseline.path / "tracked.txt").write_text("executor reviewed change\n")
+        (baseline.path / "agent-added.txt").write_text("new reviewed artifact\n")
+        after = baseline.capture()
+        changes = baseline.changes(before, after, scope + ("agent-added.txt",))
+        publication = baseline.publish_to_source(
+            before, after, changes, scope + ("agent-added.txt",), "operation-test")
+        assert publication["state"] == "published"
+        assert (root / "tracked.txt").read_text() == "executor reviewed change\n"
+        assert (root / "agent-added.txt").read_text() == "new reviewed artifact\n"
+        assert (root / "new.txt").read_text() == "preexisting new file\n"
+        assert not (root / "gone.txt").exists()
+        assert (root / ".git" / "index").read_bytes() == index
+        assert git(root, "rev-parse", "HEAD").strip() == head
+        assert baseline.capture()["fingerprint"] == after["fingerprint"]
+
+
+def test_operational_workspace_blocks_concurrent_source_edit_and_recovers_baseline(tmp_path):
+    root = repository(tmp_path / "repo")
+    scope = ("tracked.txt",)
+    with GitLocalProvider() as provider:
+        source = GitChangeTracker(provider, root)
+        workspace = OperationalWorkspace(source,
+            root / ".agentflow" / "operational-workspaces" / "cycle-concurrent" / "workspace",
+            "cycle-concurrent")
+        before = workspace.prepare(scope)
+        (workspace.path / "tracked.txt").write_text("executor version\n")
+        after = workspace.stage_capture()
+        changes = workspace.changes(before, after, scope)
+        (root / "tracked.txt").write_text("concurrent user version\n")
+        with pytest.raises(GitConflict, match="baseline_file_changed"):
+            workspace.publish_to_source(before, after, changes, scope, "operation-concurrent")
+        assert (root / "tracked.txt").read_text() == "concurrent user version\n"
+        assert git(root, "status", "--porcelain").strip()
+        with pytest.raises(GitConflict, match="baseline_file_changed"):
+            workspace.capture()
+
+
+def test_operational_workspace_restores_review_baseline_without_recopying_candidate_changes(tmp_path):
+    root = repository(tmp_path / "repo")
+    scope = ("tracked.txt",)
+    workspace_path = root / ".agentflow" / "operational-workspaces" / "cycle-restore" / "workspace"
+    with GitLocalProvider() as provider:
+        original = OperationalWorkspace(GitChangeTracker(provider, root), workspace_path,
+                                        "cycle-restore")
+        before = original.prepare(scope)
+        (workspace_path / "tracked.txt").write_text("candidate change\n")
+        expected = original.capture()
+        restored = OperationalWorkspace(GitChangeTracker(provider, root), workspace_path,
+                                        "cycle-restore")
+        restored.restore_baseline(before, scope)
+        assert (workspace_path / "tracked.txt").read_text() == "candidate change\n"
+        assert restored.capture()["fingerprint"] == expected["fingerprint"]
+
+
+def test_operational_workspace_rebases_only_disjoint_source_changes_on_restore(tmp_path):
+    root = repository(tmp_path / "repo")
+    (root / "unrelated.txt").write_text("baseline\n")
+    scope = ("tracked.txt", "unrelated.txt")
+    workspace_path = root / ".agentflow" / "operational-workspaces" / "cycle-rebase" / "workspace"
+    with GitLocalProvider() as provider:
+        original = OperationalWorkspace(GitChangeTracker(provider, root), workspace_path,
+                                        "cycle-rebase")
+        before = original.prepare(scope)
+        (workspace_path / "tracked.txt").write_text("executor change\n")
+        (root / "unrelated.txt").write_text("concurrent user change\n")
+        restored = OperationalWorkspace(GitChangeTracker(provider, root), workspace_path,
+                                        "cycle-rebase")
+        restored.restore_baseline(before, scope, rebase_paths=("tracked.txt",))
+        assert (root / "unrelated.txt").read_text() == "concurrent user change\n"
+        after = restored.capture()
+        changes = restored.changes(before, after, scope)
+        published = restored.publish_to_source(before, after, changes, scope, "rebase-test")
+        assert published["state"] == "published"
+        assert (root / "tracked.txt").read_text() == "executor change\n"
+        assert (root / "unrelated.txt").read_text() == "concurrent user change\n"
+
+
+def test_operational_workspace_correction_uses_normalized_capture_and_blocks_stage_races(tmp_path):
+    root = repository(tmp_path / "repo")
+    scope = ("tracked.txt",)
+    with GitLocalProvider() as provider:
+        source = GitChangeTracker(provider, root)
+        workspace = OperationalWorkspace(source,
+            root / ".agentflow" / "operational-workspaces" / "cycle-correction" / "workspace",
+            "cycle-correction")
+        before = workspace.prepare(scope)
+        expected_hash = before["files"]["tracked.txt"]["sha256"]
+        edit = {"path": "tracked.txt", "before_sha256": expected_hash,
+                "content": "corrected in isolated stage\n"}
+
+        published = workspace.publish(before, [edit], {"tracked.txt"})
+        assert published["files"]["tracked.txt"]["sha256"] != expected_hash
+        assert (workspace.path / "tracked.txt").read_text() == "corrected in isolated stage\n"
+        assert (root / "tracked.txt").read_text() == "base\n"
+
+        concurrent_baseline = workspace.capture()
+        (workspace.path / "tracked.txt").write_text("concurrent stage edit\n")
+        with pytest.raises(GitConflict, match="state_changed_before_publication"):
+            workspace.publish(concurrent_baseline, [edit], {"tracked.txt"})
+        assert (root / "tracked.txt").read_text() == "base\n"

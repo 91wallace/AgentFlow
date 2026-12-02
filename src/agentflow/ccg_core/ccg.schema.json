@@ -1,0 +1,301 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-context-graph:contract:1.0",
+  "title": "Code Context Graph universal contract v1.0",
+  "description": "Versioned, language-neutral records for the initial CCG foundation. SQLite remains authoritative; graph JSON is derived. JSON Schema validates individual record shape and declared enums; workspace, generation, evidence-origin, claim-link, method/reference-kind compatibility, external-manifest, and publication invariants require contextual validation by validate_bundle and the transactional storage boundary.",
+  "$defs": {
+    "ProjectRecord": {
+      "type": "object",
+      "required": ["contract_version", "project_id", "name"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "project_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "name": {"type": "string", "minLength": 1, "maxLength": 300},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "WorkspaceRecord": {
+      "type": "object",
+      "required": ["contract_version", "workspace_id", "project_id", "root_path", "active_generation_id"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "workspace_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "project_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "root_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "active_generation_id": {"type": ["integer", "null"], "minimum": 1},
+        "analysis_policy": {"type": "string", "enum": ["static_only"]},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "BuildContextRecord": {
+      "type": "object",
+      "required": ["contract_version", "build_context_id", "workspace_id", "config_digest", "language"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "build_context_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "workspace_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "config_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "language": {"type": "string", "minLength": 1, "maxLength": 100},
+        "config_file_refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "external_bindings": {"type": "array", "items": {"type": "object", "required": ["target_ref", "span_ref"], "properties": {"target_ref": {"type": "string", "minLength": 1, "maxLength": 500}, "span_ref": {"type": "string", "minLength": 1, "maxLength": 500}}, "additionalProperties": false}},
+        "effective": {"type": "boolean"},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "AnalysisEnvelope": {
+      "type": "object",
+      "required": ["contract_version", "analyzer_id", "analyzer_version", "workspace_id", "analysis_id", "input_digest", "analysis_status"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "analyzer_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "analyzer_version": {"type": "string", "minLength": 1, "maxLength": 100},
+        "workspace_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "analysis_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "build_context_id": {"type": ["string", "null"], "maxLength": 200},
+        "input_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "analysis_status": {"type": "string", "enum": ["complete", "partial", "failure"]},
+        "capabilities": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "GraphGenerationRecord": {
+      "type": "object",
+      "required": ["contract_version", "graph_generation", "workspace_id", "generation_state", "created_at", "coverage", "diagnostic_count", "manifest_sha256"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "graph_generation": {"type": "integer", "minimum": 1},
+        "workspace_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "generation_state": {"type": "string", "enum": ["building", "committed", "partial", "invalid"]},
+        "created_at": {"type": "string", "minLength": 1, "maxLength": 100},
+        "published_at": {"type": ["string", "null"], "maxLength": 100},
+        "coverage": {"type": "number", "minimum": 0, "maximum": 1},
+        "diagnostic_count": {"type": "integer", "minimum": 0},
+        "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "NodeRecord": {
+      "type": "object",
+      "required": ["contract_version", "node_ref", "workspace_id", "stable_key", "node_kind"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "node_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "workspace_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "stable_key": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "node_kind": {"type": "string", "enum": ["file", "module", "symbol", "component", "type", "route", "style", "token", "external", "other"]},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "FileRecord": {
+      "type": "object",
+      "required": ["contract_version", "file_ref", "workspace_id", "relative_path", "language", "content_sha256", "size_bytes", "parser_status"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "file_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "workspace_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "relative_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "language": {"type": "string", "minLength": 1, "maxLength": 100},
+        "content_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "encoding": {"type": "string", "minLength": 1, "maxLength": 100},
+        "size_bytes": {"type": "integer", "minimum": 0},
+        "parser_status": {"type": "string", "enum": ["supported", "partial", "failed", "skipped"]},
+        "build_context_id": {"type": ["string", "null"], "maxLength": 200},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "CodeRegion": {
+      "type": "object",
+      "required": ["contract_version", "region_ref", "file_ref", "language", "scope", "start_offset", "end_offset", "offset_unit"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "region_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "file_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "language": {"type": "string", "minLength": 1, "maxLength": 100},
+        "scope": {"type": "string", "minLength": 1, "maxLength": 500},
+        "start_offset": {"type": "integer", "minimum": 0},
+        "end_offset": {"type": "integer", "minimum": 0},
+        "offset_unit": {"const": "utf8_byte"},
+        "graph_generation": {"type": "integer", "minimum": 1},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "SourceSpan": {
+      "type": "object",
+      "required": ["contract_version", "span_ref", "file_ref", "start_offset", "end_offset", "offset_unit", "start_line", "end_line", "column_unit", "content_sha256", "graph_generation"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "span_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "file_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "region_ref": {"type": ["string", "null"], "maxLength": 500},
+        "start_offset": {"type": "integer", "minimum": 0},
+        "end_offset": {"type": "integer", "minimum": 0},
+        "offset_unit": {"const": "utf8_byte"},
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "column_unit": {"const": "unicode_scalar_1based"},
+        "start_column": {"type": ["integer", "null"], "minimum": 1},
+        "end_column": {"type": ["integer", "null"], "minimum": 1},
+        "content_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "graph_generation": {"type": "integer", "minimum": 1},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "SymbolRecord": {
+      "type": "object",
+      "required": ["contract_version", "symbol_ref", "file_ref", "name", "qualified_name", "kind", "span_ref", "graph_generation"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "symbol_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "file_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "region_ref": {"type": ["string", "null"], "maxLength": 500},
+        "parent_ref": {"type": ["string", "null"], "maxLength": 500},
+        "name": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "qualified_name": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "kind": {"type": "string", "minLength": 1, "maxLength": 100},
+        "native_kind": {"type": ["string", "null"], "maxLength": 200},
+        "span_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "graph_generation": {"type": "integer", "minimum": 1},
+        "confidence_level": {"type": "string", "enum": ["high", "medium", "low"]},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "CandidateRecord": {
+      "type": "object",
+      "required": ["target_ref", "evidence_refs"],
+      "properties": {
+        "target_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+      },
+      "additionalProperties": false
+    },
+    "ReferenceRecord": {
+      "type": "object",
+      "required": ["contract_version", "reference_ref", "workspace_id", "source_symbol_ref", "reference_kind", "span_ref", "resolution_state", "candidates", "evidence_refs", "confidence_level", "graph_generation"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "reference_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "workspace_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "source_symbol_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "reference_kind": {"type": "string", "minLength": 1, "maxLength": 100},
+        "expression_sanitized": {"type": "string", "maxLength": 4096},
+        "span_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "resolution_state": {"type": "string", "enum": ["resolved", "multiple_candidates", "unresolved", "external", "dynamic"]},
+        "resolved_target_ref": {"type": ["string", "null"], "maxLength": 500},
+        "external_target_ref": {"type": ["string", "null"], "maxLength": 500},
+        "build_context_id": {"type": ["string", "null"], "maxLength": 200},
+        "resolution_method": {"type": ["string", "null"], "enum": [null, "lexical_scope_binding", "import_binding", "type_checker_binding", "framework_adapter_binding", "configuration_binding", "selector_binding", "external_manifest_binding", "static_scope_search", "name_similarity", "comment_hint", "text_proximity"], "maxLength": 200},
+        "candidates": {"type": "array", "items": {"$ref": "#/$defs/CandidateRecord"}},
+        "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "confidence_level": {"type": "string", "enum": ["high", "medium", "low"]},
+        "graph_generation": {"type": "integer", "minimum": 1},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "RelationRecord": {
+      "type": "object",
+      "required": ["contract_version", "relation_id", "workspace_id", "source_ref", "target_ref", "relation_type", "relation_status", "resolution_state", "confidence_level", "resolution_method", "evidence_refs", "validated_generation_id"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "relation_id": {"type": "string", "minLength": 1, "maxLength": 500},
+        "workspace_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "source_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "target_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "relation_type": {"type": "string", "minLength": 1, "maxLength": 100},
+        "relation_status": {"type": "string", "enum": ["confirmed", "potential"]},
+        "resolution_state": {"type": "string", "enum": ["resolved", "multiple_candidates", "unresolved", "external", "dynamic"]},
+        "build_context_id": {"type": ["string", "null"], "maxLength": 200},
+        "confidence_level": {"type": "string", "enum": ["high", "medium", "low"]},
+        "resolution_method": {"type": ["string", "null"], "enum": [null, "lexical_scope_binding", "import_binding", "type_checker_binding", "framework_adapter_binding", "configuration_binding", "selector_binding", "external_manifest_binding", "static_scope_search", "name_similarity", "comment_hint", "text_proximity"], "maxLength": 200},
+        "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "validated_generation_id": {"type": "integer", "minimum": 1},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "EvidenceRecord": {
+      "type": "object",
+      "required": ["contract_version", "evidence_ref", "evidence_kind", "source_ref", "span_ref", "graph_generation", "freshness"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "evidence_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "evidence_kind": {"type": "string", "enum": ["code", "test", "documentation", "diagnostic"]},
+        "source_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "claim_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "supports_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "span_ref": {"type": ["string", "null"], "maxLength": 500},
+        "graph_generation": {"type": "integer", "minimum": 1},
+        "freshness": {"type": "string", "enum": ["verified_current", "likely_current", "stale_or_unknown"]},
+        "limitations": {"type": "array", "items": {"type": "string", "maxLength": 1000}},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "FactRecord": {
+      "type": "object",
+      "required": ["contract_version", "fact_ref", "subject_ref", "category", "value_sanitized", "claim_kind", "observed_state", "confidence_level", "criticality", "evidence_refs", "graph_generation"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "fact_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "subject_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "category": {"type": "string", "minLength": 1, "maxLength": 200},
+        "value_sanitized": {"type": ["string", "object", "array", "boolean", "integer", "number", "null"]},
+        "claim_kind": {"type": "string", "enum": ["static_behavior", "test_exercised_behavior", "explicit_obligation", "unsupported_inference", "unknown"]},
+        "observed_state": {"type": "string", "enum": ["identified", "not_identified", "unknown"]},
+        "confidence_level": {"type": "string", "enum": ["high", "medium", "low"]},
+        "criticality": {"type": "string", "enum": ["none", "low", "medium", "high"]},
+        "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "graph_generation": {"type": "integer", "minimum": 1},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "DiagnosticRecord": {
+      "type": "object",
+      "required": ["contract_version", "diagnostic_ref", "code", "severity", "message_sanitized", "source", "impact_scope", "graph_generation"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "diagnostic_ref": {"type": "string", "minLength": 1, "maxLength": 500},
+        "code": {"type": "string", "minLength": 1, "maxLength": 100},
+        "severity": {"type": "string", "enum": ["info", "warning", "error", "critical"]},
+        "message_sanitized": {"type": "string", "minLength": 1, "maxLength": 4000},
+        "source": {"type": "string", "minLength": 1, "maxLength": 200},
+        "file_ref": {"type": ["string", "null"], "maxLength": 500},
+        "span_ref": {"type": ["string", "null"], "maxLength": 500},
+        "impact_scope": {"type": "string", "enum": ["reference", "symbol", "file", "workspace"]},
+        "graph_generation": {"type": "integer", "minimum": 1},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "GraphResponse": {
+      "type": "object",
+      "required": ["contract_version", "status", "graph_generation", "freshness", "items", "evidence", "warnings", "complete", "has_more"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "status": {"type": "string", "enum": ["ok", "partial", "stale", "not_found", "error", "truncated"]},
+        "graph_generation": {"type": ["integer", "null"], "minimum": 1},
+        "freshness": {"type": "string", "enum": ["verified_current", "likely_current", "stale_or_unknown"]},
+        "items": {"type": "array"},
+        "evidence": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "warnings": {"type": "array", "items": {"type": "string", "maxLength": 2000}},
+        "complete": {"type": "boolean"},
+        "has_more": {"type": "boolean"},
+        "next_cursor": {"type": ["string", "null"], "maxLength": 2000},
+        "estimated_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "extensions": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    }
+  }
+}

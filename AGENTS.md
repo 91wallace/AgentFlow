@@ -18,8 +18,44 @@ O diretório `autonomous-development-runner/` contém o protótipo ADR 0.1 extra
 - O baseline `tests/architecture_baseline.json` registra dívida existente, não arquitetura desejada. Imports em funções continuam sendo dependências de runtime; `TYPE_CHECKING` é inventariado separadamente. Não introduza violações novas nem regenere o baseline para silenciar o teste. Ao remover dívida, retire também sua exceção. Novas exceções exigem decisão arquitetural explícita.
 - `init` deve ser repetível, não destrutivo e informar conflitos sem editar arquivos existentes. `doctor` é somente leitura e Docker é opcional.
 - Evite dependências de runtime quando a biblioteca padrão atender. Não instale dependências ou execute scripts obtidos da internet sem autorização.
-- Cubra comportamentos e falhas relevantes com pytest; execute os testes disponíveis antes de concluir uma implementação.
+- Cubra comportamentos e falhas relevantes com pytest. Selecione testes focados no critério e proporcionais ao escopo, impacto e risco da tarefa; execute a suíte completa somente quando solicitada ou quando a mudança transversal tornar essa cobertura necessária. Tarefas documentais devem validar os artefatos e testes diretamente relacionados, sem iniciar automaticamente toda a suíte do produto.
+- Para validação local proporcional, use `agentflow check` (`--profile quick|standard|full`); registre os resultados estruturados e não trate execução de comando como prova do efeito solicitado.
 - Registre mudanças de escopo, decisões e limitações na documentação.
+
+## Requisitos e continuidade persistentes
+
+- Antes de implementar uma funcionalidade aprovada, reconcilie-a com
+  `docs/requirements/index.md` e a especificação modular correspondente. Registre
+  ID, requisitos, dependências, módulos, critérios de aceite e testes. Não deixe
+  requisitos apenas em prompts.
+- Mantenha `docs/implementation-plan.md` conciso; o registro canônico de estado é
+  `docs/requirements/index.md`. ADRs continuam canônicos para decisões; progresso
+  contém checkpoints/evidências datados; `functional-status.md` é derivado.
+- Distinga backlog do produto de `.agentflow/spec.toml`/`tasks.toml`, `TASKS.json`
+  e filas SQLite de execução. Reutilize os mecanismos existentes; não crie uma
+  segunda fila nem copie estado operacional para a documentação.
+- Use `PLANNED`, `IN_PROGRESS`, `IMPLEMENTED`, `VERIFIED` ou `BLOCKED` segundo as
+  definições do registro. Só marque `VERIFIED` com evidências/testes acessíveis;
+  explicite quando testes são simulados e quando provider real não foi exercitado.
+- Ao finalizar trabalho, atualize estado/evidências e o checkpoint operacional.
+  Se decisão ou especificação histórica citada não estiver disponível, registre
+  a lacuna, sem inventar seu conteúdo.
+- Aplique o [padrão de qualidade de especificações](docs/requirements/specification-standard.md):
+  requisitos relevantes devem ser persistentes, autossuficientes, claros e
+  verificáveis, com profundidade proporcional ao risco/complexidade. Preserve
+  integralmente intenção e requisitos aprovados; não remova nem transforme
+  recomendações em decisões silenciosamente. Consulte a especificação afetada
+  antes de implementar e sincronize-a após mudança funcional. Distinga fatos,
+  propostas e limitações; economia de contexto não pode perder significado.
+- Em tarefas de requisito, especificação, planejamento ou revisão documental,
+  consulte também `docs/requirements/index.md` e somente as especificações e
+  decisões relacionadas. Peça/registre explicitamente o documento como entrega
+  quando a tarefa exigir uma nova especificação; use descrição, escopo e aceite
+  da tarefa sem reproduzir toda a especificação nos arquivos operacionais.
+  Handoffs devem referenciar arquivos, IDs, decisões e restrições; o destinatário
+  confere as fontes. Em projetos externos, siga as instruções e convenções locais
+  e aplique este padrão somente quando solicitado pelo usuário ou previsto pelo
+  próprio projeto.
 
 ## Invariantes do fluxo local
 

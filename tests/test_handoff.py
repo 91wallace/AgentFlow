@@ -47,6 +47,13 @@ def test_direct_dependencies_only_no_transitive_history_and_minified_context():
     assert "como prova de aceite" in prompt
 
 
+def test_task_prompt_uses_validated_python_interpreter_guidance():
+    prompt = next_task_prompt("task", "Run validation", ("tests",))
+    assert "sys.executable" in prompt
+    assert "py -3.13" in prompt
+    assert "Não presuma que o alias python" in prompt
+
+
 @pytest.mark.parametrize("mode", ["missing", "bad", "failed"])
 def test_missing_or_invalid_dependency_context_is_not_forwarded(mode):
     value = handoff()

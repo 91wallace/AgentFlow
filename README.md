@@ -22,11 +22,29 @@ cd caminho/do/repositorio-git
 agentflow init
 agentflow doctor
 agentflow agents --format json # inventário sem iniciar inferência
+agentflow check # validação local padrão, sem chamar providers
+agentflow check --profile full # suíte ampliada e smoke CLI
 agentflow start # seleciona papéis; lê TASKS.json
 agentflow run # lê TASKS.json da raiz; ou: agentflow run "<objetivo>"
 ```
 
 `agentflow init --path caminho` inicializa a raiz do repositório Git que contém o caminho. Cria `.agentflow/config.toml` apenas quando ausente e preserva configurações existentes. Veja [instalação e uso](docs/installation.md) para esquema TOML, testes e códigos de saída.
+
+`agentflow check --profile standard` combina configuração, compilação,
+fronteiras arquiteturais e testes locais; também há perfis `quick` e `full`.
+`--fail-fast` para no primeiro check sem sucesso. O resultado é JSON estruturado. Nenhum perfil
+faz inferência real; consulte [AF-VER-01](docs/requirements/verification.md).
+
+O Code Context Graph incorporado é opcional e usa SQLite separado. Após `init`,
+indexe ou atualize com `agentflow graph index`; consulte `agentflow graph status`,
+`agentflow graph search "NomeDoSimbolo"`, `agentflow graph context <node_ref>`,
+`agentflow graph dependencies <node_ref>` e `agentflow graph impact <node_ref>`.
+O banco e o mapa derivado ficam em
+`.agentflow/codegraph/`; nenhum arquivo de contexto é criado na raiz do projeto.
+O runtime pode enriquecer tarefas com contexto estrutural seletivo. Se o índice
+não estiver disponível, a execução convencional continua. Os parsers atuais são
+estáticos e cobrem subconjuntos Python/JavaScript/TypeScript; impacto é one-hop
+confirmado. Consulte o [plano incorporado](docs/implementation-plan.md).
 
 `agentflow agents` consulta versões dos CLIs registrados e separa instalação,
 capacidades declaradas, autenticação desconhecida e modelo configurado. Gemini

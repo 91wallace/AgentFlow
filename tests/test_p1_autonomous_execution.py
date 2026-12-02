@@ -120,6 +120,66 @@ def test_fallback_executor_applies_policy_and_avoids_silent_fallback():
     assert len(res_ok.attempts) == 2
 
 
+def test_fallback_preflight_only_never_repeats_after_runner_starts():
+    from agentflow.fallback_executor import _COOLDOWN_UNTIL, _COOLDOWN_LOCK
+    with _COOLDOWN_LOCK:
+        _COOLDOWN_UNTIL.clear()
+    primary = RoleModelConfig(agent="codex")
+    alternative = RoleModelConfig(agent="antigravity")
+    calls = []
+    result = execute_with_fallback(primary,
+        lambda model, _key: (calls.append(model.agent), (_ for _ in ()).throw(TimeoutError("timed out")))[1],
+        task_id="task", idempotency_key="same-run-task",
+        authorized_candidates=(alternative,), preflight_fallback_only=True,
+        config=GlobalConfig(), monotonic=lambda: 100.0)
+    assert not result.succeeded
+    assert calls == ["codex"]
+    assert len(result.attempts) == 1
+
+
+def test_fallback_preflight_skips_cooldown_and_uses_authorized_candidate():
+    from agentflow.fallback_executor import _COOLDOWN_UNTIL, _COOLDOWN_LOCK
+    primary = RoleModelConfig(agent="codex")
+    alternative = RoleModelConfig(agent="antigravity")
+    with _COOLDOWN_LOCK:
+        _COOLDOWN_UNTIL.clear()
+        _COOLDOWN_UNTIL[("codex", "", "")] = 200.0
+    calls = []
+    result = execute_with_fallback(primary, lambda model, _key: calls.append(model.agent) or "ok",
+        task_id="task", idempotency_key="k", authorized_candidates=(alternative,),
+        preflight_fallback_only=True, config=GlobalConfig(), monotonic=lambda: 100.0)
+    assert result.succeeded and result.selected == alternative
+    assert calls == ["antigravity"]
+    with _COOLDOWN_LOCK:
+        _COOLDOWN_UNTIL.clear()
+
+
+def test_provider_quota_cooldown_persists_across_runtime_recreation_and_shares_provider(tmp_path):
+    from agentflow.fallback_executor import _COOLDOWN_UNTIL, _COOLDOWN_LOCK
+    primary = RoleModelConfig(agent="codex", provider="openai", model="model-a")
+    same_provider = RoleModelConfig(agent="codex-alt", provider="openai", model="model-b")
+    other_provider = RoleModelConfig(agent="antigravity", provider="google", model="model-c")
+    bus = LiveEventBus(tmp_path / "events.sqlite3")
+    with _COOLDOWN_LOCK:
+        _COOLDOWN_UNTIL.clear()
+    result = execute_with_fallback(primary,
+        lambda *_: (_ for _ in ()).throw(RuntimeError("429 rate limit")),
+        task_id="task", idempotency_key="run:task", config=GlobalConfig(),
+        preflight_fallback_only=True, availability_store=bus)
+    assert not result.succeeded
+
+    restarted_bus = LiveEventBus(tmp_path / "events.sqlite3")
+    assert restarted_bus.provider_cooldown_active(same_provider)
+    assert not restarted_bus.provider_cooldown_active(other_provider)
+    calls = []
+    result = execute_with_fallback(same_provider, lambda model, _key: calls.append(model.agent) or "unexpected",
+        task_id="task2", idempotency_key="run:task2", config=GlobalConfig(),
+        authorized_candidates=(other_provider,), preflight_fallback_only=True,
+        availability_store=restarted_bus)
+    assert result.succeeded and result.selected == other_provider
+    assert calls == ["antigravity"]
+
+
 def test_subagent_dispatcher_uses_global_specializations():
     cfg = GlobalConfig(
         subagents={
@@ -144,6 +204,10 @@ def test_observability_optimizer_and_shared_context(tmp_path):
     s2 = bus.emit("run-x", "log", worker_id="w1", payload={"msg": "step 1"})
     assert s2 > s1
     assert [e["seq"] for e in bus.fetch_events("run-x", since_seq=s1)] == [s2]
+    first = bus.fetch_page("run-x", limit=1)
+    assert first["next_seq"] == s1 and first["has_more"]
+    assert bus.fetch_page("run-x", since_seq=first["next_seq"])["events"][0]["seq"] == s2
+    assert LiveEventBus(db_path).fetch_page("run-x", since_seq=s2)["events"] == []
 
     opt = CommunicationOptimizer()
     msgs = [

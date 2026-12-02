@@ -392,6 +392,18 @@ class LocalProcessRuntime:
                 value = os.environ.get(name)
                 if value:
                     environment[name] = value
+            # Python test suites commonly create temporary Git workspaces.
+            # Keep the validator environment hermetic while exposing only the
+            # already-resolved Git executable directory, never the caller PATH.
+            git_executable = shutil.which("git")
+            if git_executable:
+                try:
+                    git_path = Path(git_executable).resolve(strict=True)
+                    if (git_path.is_file() and git_path.suffix.casefold() == ".exe"
+                            and git_path.name.casefold() == "git.exe"):
+                        environment["PATH"] = str(git_path.parent)
+                except OSError:
+                    pass
         else:
             environment["PATH"] = "/usr/local/bin:/usr/bin:/bin"
             environment["LANG"] = environment.get("LANG", "C.UTF-8")
@@ -547,3 +559,18 @@ class LocalProcessRuntime:
                              "sha256:" + empty, "sha256:" + empty, 0, 0, False,
                              self.inspect_capabilities(RuntimeProfile.LOCAL_EXPLICIT),
                              reason[:512], process_stopped, True)
+
+
+_PYTEST_EXIT_CODES = {
+    0: "passed",
+    1: "test_failed",
+    2: "interrupted",
+    3: "internal_error",
+    4: "usage_or_config_error",
+    5: "no_tests_collected",
+}
+
+
+def classify_pytest_exit_code(exit_code: int) -> str:
+    """Classify standard pytest exit codes into actionable failure categories."""
+    return _PYTEST_EXIT_CODES.get(exit_code, "unknown_error")

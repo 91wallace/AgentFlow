@@ -44,11 +44,15 @@ def validate_review(answer, packet, min_confidence=0.8):
     required = {"id", "path", "line", "end_line", "severity", "evidence", "description",
                 "impact", "suggestion", "confidence", "resolution"}
     for value in answer["findings"]:
-        if type(value) is not dict or set(value) - {"surface"} != required:
+        if type(value) is not dict or set(value) - {"surface", "resolution_condition"} != required:
             raise ValueError("review_finding_fields_invalid")
         if any(type(value[key]) is not str or not value[key].strip() for key in (
                 "id", "path", "severity", "evidence", "description", "impact", "suggestion", "resolution")):
             raise ValueError("review_finding_text_invalid")
+        if ("resolution_condition" in value
+                and (type(value["resolution_condition"]) is not str
+                     or not value["resolution_condition"].strip())):
+            raise ValueError("review_finding_resolution_condition_invalid")
         surface = value.get("surface", "working")
         if surface not in {"working", "index", "before"}:
             raise ValueError("review_finding_surface_invalid")

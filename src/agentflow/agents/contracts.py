@@ -52,6 +52,7 @@ class ExecutionRequest:
     acceptance_criteria: tuple[tuple[str, str], ...] = ()
     workspace_id: str = ""
     model_selection: ModelSelectionRequest | None = None
+    session_mode: str = "default"
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,7 @@ class ProcessResult:
     stderr_bytes: int
     reason: str
     request_metadata: tuple[tuple[str, str], ...] = ()
+    started: bool = True
 
 
 @dataclass(frozen=True)

@@ -7,11 +7,11 @@ import pytest
 
 from agentflow.agents import (AgentCapabilities, ExecutionError, ExecutionPolicy,
                               ExecutionRequest, NormalizedAgentState,
-                              normalize_execution_state)
+                              ProcessResult, normalize_execution_state)
 from agentflow.agents.codex import CodexAdapter
 
 
-HELP = "--json --cd --strict-config --ask-for-approval never on-request"
+HELP = "--json --cd --strict-config --ephemeral --ask-for-approval never on-request"
 
 
 def adapter(tmp_path, monkeypatch, version="codex-cli 0.166.0", help_text=HELP):
@@ -26,9 +26,10 @@ def adapter(tmp_path, monkeypatch, version="codex-cli 0.166.0", help_text=HELP):
     return CodexAdapter(Path(sys.executable))
 
 
-def request(tmp_path, policy=None):
+def request(tmp_path, policy=None, *, session_mode="default"):
     (tmp_path / ".git").mkdir(exist_ok=True)
-    return ExecutionRequest("p", "t", 1, "hash", "op", tmp_path, "Do work", policy or ExecutionPolicy())
+    return ExecutionRequest("p", "t", 1, "hash", "op", tmp_path, "Do work",
+                            policy or ExecutionPolicy(), session_mode=session_mode)
 
 
 def test_native_sandbox_setting_is_inherited_without_agentflow_override(tmp_path, monkeypatch):
@@ -48,6 +49,22 @@ def test_codex_invocation_does_not_set_sandbox_and_keeps_noninteractive_approval
     assert spec.cwd == request(tmp_path).workspace.resolve()
     assert spec.arguments[spec.arguments.index("-C") + 1] == str(spec.cwd)
     assert ("AGENTFLOW_MANAGED_EXECUTION", "1") in spec.environment
+
+
+def test_isolated_review_uses_ephemeral_new_session_and_never_resume(tmp_path, monkeypatch):
+    subject = adapter(tmp_path, monkeypatch)
+    spec = subject.prepare(request(tmp_path, ExecutionPolicy(approval="never"),
+                                   session_mode="isolated_review"))
+    assert "--ephemeral" in spec.arguments
+    assert "resume" not in spec.arguments and "--last" not in spec.arguments
+    assert {"fresh-ephemeral-session", "resume-not-used"} <= set(spec.capabilities)
+
+
+def test_isolated_review_fails_closed_when_cli_cannot_prove_ephemeral_mode(tmp_path, monkeypatch):
+    subject = adapter(tmp_path, monkeypatch, help_text="--json --cd --strict-config")
+    with pytest.raises(ExecutionError, match="verifiable ephemeral sessions"):
+        subject.prepare(request(tmp_path, ExecutionPolicy(approval="never"),
+                                session_mode="isolated_review"))
 
 
 def test_adapter_does_not_override_codex_project_or_sandbox_configuration(tmp_path, monkeypatch):
@@ -118,6 +135,58 @@ def test_codex_0169_version_is_behaviorally_homologated(tmp_path, monkeypatch):
     assert availability.status == "available"
     assert availability.version == "0.169.0"
     assert availability.reason_code == "version_tested"
+
+
+def test_codex_0172_version_is_behaviorally_homologated_for_ephemeral_jsonl(
+        tmp_path, monkeypatch):
+    subject = adapter(tmp_path, monkeypatch, version="codex-cli 0.172.0")
+    availability = subject.discover()
+    assert availability.status == "available"
+    assert availability.version == "0.172.0"
+    assert availability.reason_code == "version_tested"
+    spec = subject.prepare(request(tmp_path, ExecutionPolicy(approval="never"),
+                                   session_mode="isolated_review"))
+    assert spec.arguments[:3] == ("--ask-for-approval", "never", "exec")
+    assert "--ephemeral" in spec.arguments
+    assert spec.arguments[-1] == "-"
+    assert "resume" not in spec.arguments and "--last" not in spec.arguments
+    assert {"fresh-ephemeral-session", "resume-not-used"} <= set(spec.capabilities)
+    assert "--sandbox" not in spec.arguments
+
+
+def test_unknown_newer_codex_version_stays_unhomologated(tmp_path, monkeypatch):
+    subject = adapter(tmp_path, monkeypatch, version="codex-cli 0.173.0")
+    availability = subject.discover()
+    assert availability.status == "unknown"
+    assert availability.reason_code == "version_not_homologated"
+    with pytest.raises(ExecutionError, match="não homologada"):
+        subject.prepare(request(tmp_path, session_mode="isolated_review"))
+
+
+def test_codex_ignores_malformed_intermediate_telemetry_only_with_terminal_event(tmp_path, monkeypatch):
+    subject = adapter(tmp_path, monkeypatch)
+    log = tmp_path / "events.jsonl"
+    log.write_text('{"type":"item.completed","item":{"type":"command_execution","output":"bad "line"}}\n'
+                   '{"type":"turn.completed"}\n', encoding="utf-8")
+    result = ProcessResult("process_succeeded", 0, log, tmp_path / "stderr.log",
+                           "sha256:out", "sha256:err", log.stat().st_size, 0, "")
+    interpreted = subject.interpret(result)
+    assert interpreted.process_status == "process_succeeded"
+    assert "turn.completed" in interpreted.summary
+    assert "malformed_intermediate_events=1" in interpreted.summary
+
+
+def test_codex_does_not_accept_malformed_or_failed_terminal_event(tmp_path, monkeypatch):
+    subject = adapter(tmp_path, monkeypatch)
+    log = tmp_path / "events.jsonl"
+    result = ProcessResult("process_succeeded", 0, log, tmp_path / "stderr.log",
+                           "sha256:out", "sha256:err", 0, 0, "")
+    log.write_text('{"type":"turn.completed"', encoding="utf-8")
+    with pytest.raises(ExecutionError, match="não confirmou conclusão"):
+        subject.interpret(result)
+    log.write_text('{"type":"turn.completed"}\n{"type":"turn.failed"}\n', encoding="utf-8")
+    with pytest.raises(ExecutionError, match="não confirmou conclusão"):
+        subject.interpret(result)
 
 
 def test_shared_state_normalization_preserves_ambiguous_outcomes():

@@ -145,6 +145,7 @@ def test_authorized_controller_uses_existing_codex_adapter_runtime_and_persists_
     assert "Tarefa: create-note" in adapter.request.instruction
     assert "Escopo: workspace" in adapter.request.instruction
     assert "JSON minificado" in adapter.request.instruction
+    assert adapter.request.session_mode == "isolated_review"
     assert 1 <= policy.timeout_seconds <= 120
     assert operation_id.startswith("apl-attempt-")
     assert cancellation.is_set() is False
@@ -154,7 +155,77 @@ def test_authorized_controller_uses_existing_codex_adapter_runtime_and_persists_
     assert dict(cycles.load(snapshot.cycle_id).outcomes)[job.job_id].handoff == handoff()
     assert task["process_identity_json"]
     assert json.loads(task["outcome_json"])["evidence"][0]["kind"] == "codex_process_receipt"
-    assert json.loads(task["outcome_json"])["evidence"][0]["operation_id"].startswith("apl-op-")
+    receipt = json.loads(task["outcome_json"])["evidence"][0]
+    assert receipt["operation_id"].startswith("apl-op-")
+    assert receipt["invocation"]["operation_id"] == receipt["operation_id"]
+    assert receipt["invocation"]["requested_profile"] == "codex_exec_ephemeral"
+    assert receipt["invocation"]["session_status"] == "unverified"
+    assert receipt["invocation"]["event_types"] == ["item.completed", "turn.completed"]
+
+
+def test_codex_invocation_evidence_hashes_session_and_omits_event_content(tmp_path):
+    from types import SimpleNamespace
+    from agentflow.apl.codex_execution import _codex_process_evidence
+
+    log = tmp_path / "events.jsonl"
+    log.write_text(
+        json.dumps({"type": "thread.started", "thread_id": "opaque-session-secret"}) + "\n"
+        + json.dumps({"type": "item.completed", "item": {"type": "command_execution",
+             "name": "powershell", "status": "completed", "command": "private command text"}}) + "\n"
+        + json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+             "text": "private conversation must not persist"}}) + "\n"
+        + json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 12, "cached_input_tokens": 5, "cache_write_input_tokens": 0,
+            "output_tokens": 3, "reasoning_output_tokens": 1}}) + "\n", encoding="utf-8")
+    spec = ProcessSpec(Path("C:/bin/codex.exe"), ("exec", "--ephemeral"), tmp_path,
+                       "private prompt", (), "codex", "0.172.0", "unknown", "never",
+                       ("fresh-ephemeral-session", "resume-not-used"))
+    request = SimpleNamespace(operation_id="operation-123", session_mode="isolated_review")
+    evidence = _codex_process_evidence(log, spec, request)
+    assert evidence["session_status"] == "verified_local_controls"
+    assert evidence["session_identity_sha256"] == "sha256:" + hashlib.sha256(
+        b"opaque-session-secret").hexdigest()
+    assert evidence["event_types"] == ["thread.started", "item.completed", "item.completed", "turn.completed"]
+    assert evidence["item_types"] == ["command_execution", "agent_message"]
+    assert evidence["tool_calls"] == [{"event_type": "item.completed", "item_type": "command_execution",
+                                       "tool": "powershell", "status": "completed"}]
+    assert evidence["turn_completed"] is True
+    assert evidence["token_usage"]["input_tokens"] == 12
+    assert evidence["token_usage_state"] == "measured"
+    assert "private conversation" not in str(evidence)
+    assert "private command text" not in str(evidence)
+    assert "opaque-session-secret" not in str(evidence)
+
+
+def test_codex_token_usage_rejects_malformed_or_missing_values(tmp_path):
+    from types import SimpleNamespace
+    from agentflow.apl.codex_execution import _codex_process_evidence
+
+    spec = SimpleNamespace(cwd=tmp_path, capabilities=(), effective_sandbox="unknown")
+    request = SimpleNamespace(operation_id="op", session_mode="default")
+    log = tmp_path / "events.jsonl"
+    log.write_text(json.dumps({"type": "turn.completed", "usage": {
+        "input_tokens": True, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+        "output_tokens": 1, "reasoning_output_tokens": 0}}), encoding="utf-8")
+    evidence = _codex_process_evidence(log, spec, request)
+    assert evidence["token_usage"] is None
+    assert evidence["token_usage_state"] == "unavailable"
+
+
+def test_gate_failure_diagnostic_accepts_only_sanitized_explicit_effects(tmp_path):
+    from agentflow.apl.codex_execution import _gate_failure_diagnostic
+
+    path = tmp_path / "stderr.log"
+    path.write_text(
+        "ordinary test failure details\nAGENTFLOW_GATE_DIAGNOSTIC:{\"schema_version\":1,"
+        "\"kind\":\"artifact_check_failed\",\"check_id\":\"\",\"effects\":["
+        "{\"criterion_id\":\"artifact\",\"path\":\"out/report.json\","
+        "\"effect_status\":\"missing\"}]}\n", encoding="utf-8")
+    diagnostic = _gate_failure_diagnostic(path)
+    assert diagnostic == {"kind": "artifact_check_failed", "check_id": "", "effects": [
+        {"criterion_id": "artifact", "path": "out/report.json", "effect_status": "missing"}],
+        "details": {}}
+    assert "ordinary test failure details" not in str(diagnostic)
 
 
 def test_grant_revocation_at_last_pre_spawn_gate_prevents_started_process(tmp_path):

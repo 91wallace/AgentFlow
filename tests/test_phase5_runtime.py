@@ -106,6 +106,34 @@ def test_bad_digest_shell_and_sensitive_environment_are_rejected_before_gate_spa
     assert "sensitive" in result.reason
 
 
+def test_windows_validator_environment_exposes_only_resolved_git_directory(tmp_path, monkeypatch):
+    executable = tmp_path / "trusted-git" / "git.exe"
+    executable.parent.mkdir()
+    executable.write_bytes(b"synthetic executable marker")
+    monkeypatch.setattr("agentflow.validation.runtime.shutil.which", lambda name: (
+        str(executable) if name == "git" else None))
+    monkeypatch.setattr("agentflow.validation.runtime.os.name", "nt")
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "windows"))
+    monkeypatch.setenv("PATH", "C:\\unrelated\\bin")
+    environment = LocalProcessRuntime()._environment(make_request(tmp_path, ("--version",)))
+    assert environment["PATH"] == str(executable.parent)
+    assert "unrelated" not in environment["PATH"]
+    assert environment["SYSTEMROOT"] == str(tmp_path / "windows")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows validator PATH contract")
+def test_windows_validator_can_run_git_from_hermetic_path(tmp_path):
+    import shutil
+    if not shutil.which("git"):
+        pytest.skip("Git is not installed")
+    request = make_request(tmp_path, (
+        "-c", "import subprocess; subprocess.run(['git','--version'],check=True)"))
+    result = LocalProcessRuntime().run(request, Event(), lambda _: None, lambda _: None)
+    assert result.exit_code == 0
+    assert "git version" in request.output_directory.joinpath("stdout.log").read_text(
+        encoding="utf-8").lower()
+
+
 def test_version_mismatch_stops_before_the_gate_process(tmp_path):
     request = make_request(tmp_path, ("--version",), expected_version="not-the-installed-version")
     runtime = LocalProcessRuntime()

@@ -11,6 +11,7 @@ from .registry import AdapterDescriptor, AgentRegistry
 
 from .contracts import AgentAvailability, AgentCapabilities, ExecutionError, normalize_execution_state
 from .selection import ModelSelectionRequest
+from agentflow.process_errors import SpawnFailure
 
 
 class SelectedAdapter:
@@ -41,6 +42,8 @@ class SelectedAdapter:
         selection = (ModelSelectionRequest(self.choice.agent, self.choice.provider, self.choice.model,
                                            "agentflow:" + self.choice.source)
                      if self.choice.model else None)
+        if self.adapter_id == "codex" and selection is not None:
+            raise ExecutionError("Codex CLI não confirma seleção explícita de modelo")
         return replace(request, model_selection=selection,
             policy=replace(request.policy, approval="never" if self.adapter_id == "codex" else None))
 
@@ -50,6 +53,9 @@ class SelectedAdapter:
     prepare = prepare_task
 
     def collect_result(self, result):
+        if not getattr(result, "started", True):
+            raise SpawnFailure(
+                "executor indisponível antes da criação do processo")
         value = self.native.interpret(result)
         if value.process_status != "process_succeeded":
             return value
@@ -71,13 +77,20 @@ class SelectedAdapter:
 
 def create_adapter(choice, *, allow_unverified_model=False):
     if choice.agent == "codex" and choice.model:
-        raise ExecutionError("seleção manual de modelo Codex ainda não é atestável por este adaptador")
+        if not allow_unverified_model:
+            raise ExecutionError("seleção manual de modelo Codex ainda não é atestável por este adaptador")
+    if choice.agent == "antigravity" and choice.model and not allow_unverified_model:
+        raise ExecutionError("seleção manual Antigravity requer catálogo provider/model observado")
+    if choice.agent == "opencode" and choice.model and not allow_unverified_model:
+        raise ExecutionError("seleção manual OpenCode requer catálogo provider/model verificado")
     if choice.agent == "gemini" and choice.model and not allow_unverified_model:
         raise ExecutionError("seleção manual Gemini sem atestação de provider; use o padrão nativo do CLI")
     if choice.agent == "gemini" and choice.model and choice.provider != "native":
         raise ExecutionError("Gemini não oferece seleção de provider; use provider=native")
     # Preserve the native Codex path and its tested capabilities.
     native = create_registry().resolve(choice.agent)._native()
+    if choice.agent == "codex" and choice.model and allow_unverified_model:
+        return SelectedAdapter(native, choice, allow_unverified_model=True)
     return native if choice.agent == "codex" and not choice.model else SelectedAdapter(
         native, choice, allow_unverified_model=allow_unverified_model)
 
@@ -118,6 +131,14 @@ class RegisteredCLIAdapter:
         return AgentCapabilities(
             "unknown", (), False, False, False, "agentflow.runtime.local",
             "agentflow.runtime.local", "agentflow.state.execution", "agentflow.state.execution")
+
+    def discover_models(self):
+        hook = getattr(self._native(), "discover_models", None)
+        return hook() if hook else None
+
+    def discover_authentication(self):
+        hook = getattr(self._native(), "discover_authentication", None)
+        return hook() if hook else "unknown"
 
     def prepare(self, request):
         return self._native().prepare(request)

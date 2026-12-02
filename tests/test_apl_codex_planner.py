@@ -30,10 +30,14 @@ def valid_mapping():
 
 
 class FakeAdapter:
+    adapter_id = "codex"
+
     def prepare(self, request):
         self.request = request
         return ProcessSpec(Path("codex"), (), request.workspace, request.instruction,
-                           (), "fake", "test", "unknown", "never")
+                           (), "fake", "test", "unknown", "never",
+                           ("fresh-ephemeral-session", "resume-not-used")
+                           if request.session_mode in {"isolated_review", "inference_only"} else ())
 
     def interpret(self, result):
         return AgentResult(result.status, "turn.completed")
@@ -56,6 +60,8 @@ class FakeRuntime:
         output = self.tmp_path / "stdout.jsonl"
         content = "" if self.text is None else json.dumps({"type": "item.completed", "item": {
             "type": "agent_message", "text": self.text}}) + "\n"
+        if "fresh-ephemeral-session" in spec.capabilities:
+            content = json.dumps({"type": "thread.started", "thread_id": "synthetic-session-secret"}) + "\n" + content
         output.write_text(content, encoding="utf-8")
         stderr = self.tmp_path / "stderr.log"
         stderr.write_text("", encoding="utf-8")
@@ -73,6 +79,68 @@ def adapter(tmp_path, *, text=None, status="process_succeeded", cancel=None, **o
 def test_codex_planner_is_explicit_opt_in(tmp_path):
     with pytest.raises(PlannerUnavailable, match="opt-in"):
         CodexCLIPlannerAdapter(tmp_path / "state.sqlite3")
+
+
+def test_review_planner_accepts_the_configured_1800_second_budget(tmp_path):
+    assert adapter(tmp_path, timeout_seconds=1800).timeout_seconds == 1800
+
+
+def test_isolated_planner_records_hashed_new_session_without_resume(tmp_path):
+    subject = adapter(tmp_path, text='{"ok":true}', isolated_session=True)
+    assert subject.invoke_structured("Return JSON", "goldfish-review") == {"ok": True}
+    evidence = subject.last_session_evidence
+    assert evidence["status"] == "verified_local_controls"
+    assert evidence["mechanism"] == "codex_exec_ephemeral"
+    assert evidence["resume_used"] is False
+    assert evidence["session_identity_sha256"].startswith("sha256:")
+    assert "synthetic-session-secret" not in str(evidence)
+
+
+def test_isolated_antigravity_session_uses_fresh_conversation_id(tmp_path):
+    class AntigravityAdapter(FakeAdapter):
+        adapter_id = "antigravity"
+
+    subject = CodexCLIPlannerAdapter(tmp_path / "state.sqlite3", enabled=True,
+        agent_adapter=AntigravityAdapter(), runtime=FakeRuntime(tmp_path), isolated_session=True)
+    from agentflow.agents import ExecutionPolicy
+    from agentflow.agents.contracts import ExecutionRequest
+    import subprocess
+    workspace = tmp_path / "review-workspace"
+    workspace.mkdir()
+    CodexCLIPlannerAdapter._initialize_synthetic_git_workspace(workspace)
+    request = ExecutionRequest("project", "goldfish-review", 1, "sha256:" + "a" * 64,
+        "review-1", workspace, "review artifacts only", ExecutionPolicy(), session_mode="isolated_review")
+    spec = subject.agent_adapter.prepare(request)
+    stream = tmp_path / "agy.jsonl"
+    stream.write_text(json.dumps({"event": "init", "conversation_id": "private-conversation-id"})
+        + "\n" + json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n",
+        encoding="utf-8")
+    evidence = subject._session_evidence(spec, stream)
+    assert evidence["status"] == "verified_local_controls"
+    assert evidence["mechanism"] == "antigravity_fresh_cli_conversation"
+    assert evidence["resume_used"] is False
+    assert evidence["session_identity_sha256"].startswith("sha256:")
+    assert "private-conversation-id" not in str(evidence)
+
+
+def test_isolated_antigravity_rejects_missing_session_identity_or_failed_result(tmp_path):
+    class AntigravityAdapter(FakeAdapter):
+        adapter_id = "antigravity"
+
+    subject = CodexCLIPlannerAdapter(tmp_path / "state.sqlite3", enabled=True,
+        agent_adapter=AntigravityAdapter(), runtime=FakeRuntime(tmp_path), isolated_session=True)
+    from agentflow.agents import ExecutionPolicy
+    from agentflow.agents.contracts import ExecutionRequest
+    workspace = tmp_path / "review-workspace"
+    workspace.mkdir()
+    CodexCLIPlannerAdapter._initialize_synthetic_git_workspace(workspace)
+    request = ExecutionRequest("project", "goldfish-review", 1, "sha256:" + "a" * 64,
+        "review-1", workspace, "review artifacts only", ExecutionPolicy(), session_mode="isolated_review")
+    spec = subject.agent_adapter.prepare(request)
+    stream = tmp_path / "agy.jsonl"
+    stream.write_text(json.dumps({"event": "init", "conversation_id": ""}) + "\n"
+        + json.dumps({"event": "result", "result": {"status": "ERROR"}}) + "\n", encoding="utf-8")
+    assert subject._session_evidence(spec, stream)["status"] == "unverified"
 
 
 def test_synthetic_workspace_is_a_real_git_root_without_remotes(tmp_path):
@@ -102,6 +170,14 @@ def test_codex_planner_decodes_structured_proposal_without_native_mode_overrides
 def test_codex_planner_rejects_malformed_or_command_shaped_output(tmp_path, text):
     with pytest.raises(ValueError):
         adapter(tmp_path, text=text).propose(context())
+
+
+def test_codex_planner_accepts_only_a_single_outer_json_fence():
+    value = {"schema_version": 1, "decision": "CONTINUE"}
+    assert CodexCLIPlannerAdapter._decode_json(
+        "```json\n" + json.dumps(value) + "\n```") == value
+    with pytest.raises(ValueError, match="not JSON"):
+        CodexCLIPlannerAdapter._decode_json("Review result:\n```json\n" + json.dumps(value) + "\n```")
 
 
 def test_codex_planner_enforces_input_output_timeout_and_cancel_limits(tmp_path):

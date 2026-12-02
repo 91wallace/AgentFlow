@@ -50,6 +50,37 @@ def _grant(snapshot, *, operations=None, expiry=None, state="approved"):
     )
 
 
+def test_ifr_reopens_only_unpublished_missing_artifact_for_focused_attempt(tmp_path):
+    snapshot = _snapshot((JobProposal("first", "implement", (), ("workspace",), ("criterion-1",)),))
+    store = SQLiteAuthorizedExecutionStore(str(tmp_path / "state.sqlite3"))
+    grant = _grant(snapshot)
+    run_id = store.create(cycle_id=snapshot.cycle_id, grant=grant, snapshot=snapshot)
+    from agentflow.apl.authorized_execution import _utc_now
+    now = _utc_now()
+    reserved = store.reserve_next(run_id, snapshot.jobs[0], grant=grant, now=now)
+    store.mark_running(run_id, "first", now=now)
+    outcome = ExecutionOutcome("succeeded", "gate missing", ({
+        "kind": "git_review", "operation_id": reserved["operation_id"], "state": "FAILED"},))
+    store.record_outcome(run_id, "first", outcome, validated=False,
+        elapsed_seconds=1, now=now, quality_result=QualityResult.FAIL, budget_currency="USD")
+    store.escalate_ifr(run_id, "first", task_state="failed", now=now,
+        summary={"diagnosis": {"effect_state": "effects_possible"}, "decision": {"retry": False}})
+    proof = {"effect_state": "reconciled_safe", "publication": "none",
+        "fingerprint": "sha256:" + "1" * 64, "review_operation_id": reserved["operation_id"],
+        "missing": [{"path": "tests/test_x.py", "criterion_id": "criterion-1"}]}
+    with pytest.raises(AuthorizedExecutionError, match="ifr_focused_gate_grant_expired"):
+        store.authorize_focused_gate_recovery(run_id, "first", proof,
+                                               now="2100-01-01T00:00:00+00:00")
+    store.authorize_focused_gate_recovery(run_id, "first", proof, now=now)
+    recovered = store.load(run_id)
+    assert recovered["status"] == "ready"
+    assert recovered["tasks"][0]["status"] == "retryable"
+    assert any(event["event_type"] == "ifr.focused_correction_authorized"
+               for event in recovered["events"])
+    with pytest.raises(AuthorizedExecutionError, match="ifr_focused_gate_run_not_recoverable"):
+        store.authorize_focused_gate_recovery(run_id, "first", proof, now=now)
+
+
 class GrantResolver:
     def __init__(self, grant):
         self.grant = grant
@@ -120,6 +151,73 @@ def test_one_grant_runs_sequential_plan_to_completion_and_persists(tmp_path):
     assert len(cycles.load("cycle-1").outcomes) == 2
     assert runs.load(result["run_id"])["status"] == "completed"
     assert len(result["events"]) >= 5
+
+
+def test_paused_at_task_boundary_run_resumes_without_replaying_completed_tasks(tmp_path):
+    executor = SyntheticExecutor()
+    _, cycles, runs, resolver, runner, snapshot = _setup(tmp_path, executor=executor)
+    run_id = runs.create(cycle_id=snapshot.cycle_id, grant=resolver.grant, snapshot=snapshot)
+    runs.finish(run_id, status="blocked", reason="paused_at_task_boundary",
+                now=datetime.now(timezone.utc).isoformat())
+
+    result = runner.resume(run_id)
+
+    assert result["status"] == "completed"
+    assert [item[0] for item in executor.calls] == ["first", "second"]
+    assert runs.load(run_id)["status"] == "completed"
+    assert any(event["event_type"] == "run.resumed" for event in runs.load(run_id)["events"])
+    assert cycles.load(snapshot.cycle_id).state is APLState.COMPLETED
+
+
+def test_active_runs_reject_only_overlapping_workspace_write_scopes(tmp_path):
+    from dataclasses import replace
+
+    path, cycles, runs, _resolver, _runner, first = _setup(
+        tmp_path, jobs=(JobProposal("one", "write source", (), ("src",), ("check",)),))
+    first_grant = replace(_grant(first), authorized_scope=("src", "network:unconfined"))
+    runs.create(cycle_id=first.cycle_id, grant=first_grant, snapshot=first)
+
+    overlap = CycleSnapshot("cycle-overlap", "another goal", ("src/package",),
+        APLState.READY, (JobProposal("two", "write package", (), ("src/package",), ("check",)),),
+        (), 0, 0, plan_digest="sha256:" + "e" * 64, plan_revision_id="revision-2")
+    cycles.create(overlap)
+    overlap_grant = replace(_grant(overlap), grant_id="grant-overlap",
+                            proposal_id="proposal-overlap",
+                            authorized_scope=("src/package",))
+    with pytest.raises(AuthorizedExecutionError, match="workspace_scope_conflict"):
+        runs.create(cycle_id=overlap.cycle_id, grant=overlap_grant, snapshot=overlap)
+
+    independent = CycleSnapshot("cycle-independent", "docs goal", ("docs",),
+        APLState.READY, (JobProposal("three", "write docs", (), ("docs",), ("check",)),),
+        (), 0, 0, plan_digest="sha256:" + "f" * 64, plan_revision_id="revision-3")
+    cycles.create(independent)
+    independent_grant = replace(_grant(independent), grant_id="grant-independent",
+                                proposal_id="proposal-independent",
+                                authorized_scope=("docs",))
+    run_id = runs.create(cycle_id=independent.cycle_id, grant=independent_grant,
+                         snapshot=independent)
+    assert runs.load(run_id)["status"] == "ready"
+
+
+def test_review_preflight_block_preserves_confirmed_absence_of_effect(tmp_path):
+    executor = SyntheticExecutor(outcomes=[ExecutionOutcome(
+        "failed", "preexisting changes preserved; no executor dispatched",
+        ({"kind": "git_review", "state": "BLOCKED",
+          "reason": "review_ignored_source_in_task_scope"},))])
+    path, _cycles, runs, _resolver, runner, _snapshot_value = _setup(
+        tmp_path, jobs=(JobProposal("one", "write source", (), ("workspace",), ("check",)),),
+        executor=executor)
+    with pytest.raises(AuthorizedExecutionError, match="ifr_intervention_required"):
+        runner.start("cycle-1", "grant-1")
+    import sqlite3
+    with sqlite3.connect(path) as db:
+        run_id = db.execute("SELECT run_id FROM apl_authorized_runs").fetchone()[0]
+    state = runs.load(run_id)
+    assert state["status"] == "blocked"
+    diagnosis = next(json.loads(event["payload_json"]) for event in state["events"]
+                     if event["event_type"] == "ifr.diagnosis")
+    assert diagnosis["effect_state"] == "no_effect_proven"
+    assert diagnosis["failure_code"] == "review_preflight_blocked"
 
 
 def test_passwordless_local_contract_runs_full_plan_from_sqlite_without_authenticator(tmp_path):
@@ -407,6 +505,224 @@ def test_local_contract_uses_cryptographic_digest_for_spec_reference_plan(tmp_pa
         contract_store=store, cycle_store=cycles, workspace_resolver=Workspaces(),
         executor_id="synthetic", executor_version="test-v1")
     assert resolver.resolve_and_validate(contract.contract_id, snapshot.cycle_id)
+
+
+def test_local_contract_successor_preserves_bindings_and_restricts_limits(tmp_path):
+    from dataclasses import replace
+    from datetime import timedelta
+    from types import SimpleNamespace
+    import hashlib
+    import os
+
+    path, cycles, _, _, _, snapshot = _setup(tmp_path)
+    root = tmp_path / "successor-workspace"
+    root.mkdir()
+    real = root.resolve(strict=True)
+    info = real.stat()
+    identity = "sha256:" + hashlib.sha256(
+        f"{os.path.normcase(str(real))}\0{info.st_dev}:{info.st_ino}".encode()).hexdigest()
+    workspace = SimpleNamespace(path=real, workspace_id="successor-ws", identity_digest=identity)
+
+    class Workspaces:
+        def resolve(self, cycle_id):
+            return workspace
+
+    store = SQLiteAuthorizedExecutionStore(str(path))
+    grant = _grant(snapshot)
+    original = create_local_execution_contract(
+        snapshot=snapshot, workspace=workspace, executor_id="synthetic",
+        executor_version="test-v2", limits=ExecutionLimits(2, 2, 60, 1, max_iterations=10),
+        task_limits=TaskExecutionLimits(2, 30, 1), financial_policy=grant.budget_policy,
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        operation_id="successor-original")
+    original = replace(original, authorization=replace(original.authorization,
+        expires_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()))
+    store.persist_local_contract(original)
+    store.create(cycle_id=snapshot.cycle_id, grant=original.authorization, snapshot=snapshot)
+    import sqlite3
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE apl_authorized_runs SET status='blocked',reason='local_execution_contract_expired' WHERE grant_id=?", (original.contract_id,))
+    resolver = LocalExecutionContractResolver(
+        contract_store=store, cycle_store=cycles, workspace_resolver=Workspaces(),
+        executor_id="synthetic", executor_version="test-v2")
+    service = LocalAuthorizedExecutionService(
+        cycle_store=cycles, execution_store=store, resolver=resolver,
+        controller=SimpleNamespace(start=lambda *_a, **_k: {}), workspace_resolver=Workspaces())
+    successor = service.create_successor(
+        contract_id=original.contract_id, operation_id="successor-renewed",
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+        limits=ExecutionLimits(2, 1, 45, 0.5, max_iterations=8),
+        task_limits=TaskExecutionLimits(1, 20, 0.5),
+        financial_policy=FinancialBudgetPolicy(
+            FinancialBudgetMode.ESTIMATED_COST_ACCEPTED, 2, "USD"))
+    assert successor.successor_of == original.contract_id
+    assert successor.authorization.executor_id == "synthetic"
+    assert successor.authorization.executor_version == "test-v2"
+    assert store.load_local_contract(original.contract_id)[0] == original
+    assert store.load_local_contract(successor.contract_id)[0] == successor
+    assert successor.objective_digest == "sha256:" + hashlib.sha256(
+        snapshot.objective.encode("utf-8")).hexdigest()
+    with pytest.raises(AuthorizedExecutionError, match="limits_relaxed"):
+        service.create_successor(
+            contract_id=original.contract_id, operation_id="successor-zero-removal",
+            expires_at=(datetime.now(timezone.utc) + timedelta(hours=3)).isoformat(),
+            limits=ExecutionLimits(2, 1, 45, 0, max_iterations=8),
+            task_limits=TaskExecutionLimits(1, 20, 0),
+            financial_policy=FinancialBudgetPolicy(
+                FinancialBudgetMode.ESTIMATED_COST_ACCEPTED, 2, "USD"))
+
+
+@pytest.mark.parametrize("terminal_state", ["revoked", "cancelled", "completed"])
+def test_local_contract_successor_rejects_terminal_original(tmp_path, terminal_state):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    import hashlib
+    import os
+
+    path, cycles, _, _, _, snapshot = _setup(tmp_path)
+    root = tmp_path / ("terminal-" + terminal_state)
+    root.mkdir()
+    real = root.resolve(strict=True)
+    info = real.stat()
+    identity = "sha256:" + hashlib.sha256(
+        f"{os.path.normcase(str(real))}\0{info.st_dev}:{info.st_ino}".encode()).hexdigest()
+    workspace = SimpleNamespace(path=real, workspace_id="terminal-ws", identity_digest=identity)
+
+    class Workspaces:
+        def resolve(self, cycle_id):
+            return workspace
+
+    store = SQLiteAuthorizedExecutionStore(str(path))
+    grant = _grant(snapshot)
+    original = create_local_execution_contract(
+        snapshot=snapshot, workspace=workspace, executor_id="synthetic",
+        executor_version="test-v1", limits=grant.limits,
+        task_limits=TaskExecutionLimits(1, 30, 1), financial_policy=grant.budget_policy,
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        operation_id="terminal-original")
+    store.persist_local_contract(original)
+    import sqlite3
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE apl_local_execution_contracts SET state=? WHERE contract_id=?",
+                   (terminal_state, original.contract_id))
+    resolver = LocalExecutionContractResolver(contract_store=store, cycle_store=cycles,
+        workspace_resolver=Workspaces(), executor_id="synthetic", executor_version="test-v1")
+    service = LocalAuthorizedExecutionService(cycle_store=cycles, execution_store=store,
+        resolver=resolver, controller=SimpleNamespace(start=lambda *_a, **_k: {}),
+        workspace_resolver=Workspaces())
+    with pytest.raises(AuthorizedExecutionError, match="renewal_not_active"):
+        service.create_successor(contract_id=original.contract_id, operation_id="terminal-next",
+            expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+            limits=grant.limits, task_limits=TaskExecutionLimits(1, 20, 0.5),
+            financial_policy=grant.budget_policy)
+
+
+def test_local_contract_successor_rejects_paused_objective_and_financial_change(tmp_path):
+    from datetime import timedelta
+    from dataclasses import replace
+    from types import SimpleNamespace
+    import hashlib
+    import os
+
+    path, cycles, _, _, _, snapshot = _setup(tmp_path)
+    root = tmp_path / "paused-successor"
+    root.mkdir()
+    real = root.resolve(strict=True)
+    info = real.stat()
+    identity = "sha256:" + hashlib.sha256(
+        f"{os.path.normcase(str(real))}\0{info.st_dev}:{info.st_ino}".encode()).hexdigest()
+    workspace = SimpleNamespace(path=real, workspace_id="paused-ws", identity_digest=identity)
+    class Workspaces:
+        def resolve(self, cycle_id): return workspace
+    store = SQLiteAuthorizedExecutionStore(str(path))
+    grant = _grant(snapshot)
+    original = create_local_execution_contract(snapshot=snapshot, workspace=workspace,
+        executor_id="synthetic", executor_version="test-v1", limits=grant.limits,
+        task_limits=TaskExecutionLimits(1, 30, 1), financial_policy=grant.budget_policy,
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        operation_id="paused-original")
+    original = replace(original, authorization=replace(original.authorization,
+        expires_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()))
+    store.persist_local_contract(original)
+    store.create(cycle_id=snapshot.cycle_id, grant=original.authorization, snapshot=snapshot)
+    import sqlite3
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE apl_authorized_runs SET status='blocked',reason='local_execution_contract_expired' WHERE grant_id=?", (original.contract_id,))
+    resolver = LocalExecutionContractResolver(contract_store=store, cycle_store=cycles,
+        workspace_resolver=Workspaces(), executor_id="synthetic", executor_version="test-v1")
+    service = LocalAuthorizedExecutionService(cycle_store=cycles, execution_store=store,
+        resolver=resolver, controller=SimpleNamespace(start=lambda *_a, **_k: {}),
+        workspace_resolver=Workspaces())
+    cycles.save(replace(snapshot, state=APLState.PAUSED), expected_iterations=snapshot.iterations)
+    with pytest.raises(AuthorizedExecutionError, match="binding_changed"):
+        service.create_successor(contract_id=original.contract_id, operation_id="paused-next",
+            expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+            limits=grant.limits, task_limits=TaskExecutionLimits(1, 20, 0.5),
+            financial_policy=grant.budget_policy)
+
+
+def test_local_contract_expiry_only_continuity_fences_duplicate_successor_runs(tmp_path):
+    from dataclasses import replace
+    from datetime import timedelta
+    from types import SimpleNamespace
+    import hashlib
+    import os
+
+    path, cycles, _, _, _, snapshot = _setup(tmp_path)
+    root = tmp_path / "expired-successor"
+    root.mkdir()
+    real = root.resolve(strict=True)
+    info = real.stat()
+    identity = "sha256:" + hashlib.sha256(
+        f"{os.path.normcase(str(real))}\0{info.st_dev}:{info.st_ino}".encode()).hexdigest()
+    workspace = SimpleNamespace(path=real, workspace_id="expired-ws", identity_digest=identity)
+    class Workspaces:
+        def resolve(self, cycle_id): return workspace
+    store = SQLiteAuthorizedExecutionStore(str(path))
+    grant = _grant(snapshot)
+    original = create_local_execution_contract(snapshot=snapshot, workspace=workspace,
+        executor_id="synthetic", executor_version="test-v1", limits=grant.limits,
+        task_limits=TaskExecutionLimits(1, 30, 1), financial_policy=grant.budget_policy,
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        operation_id="expired-original")
+    original = replace(original, authorization=replace(original.authorization,
+        expires_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()))
+    store.persist_local_contract(original)
+    store.create(cycle_id=snapshot.cycle_id, grant=original.authorization, snapshot=snapshot)
+    import sqlite3
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE apl_authorized_runs SET status='blocked',reason='local_execution_contract_expired' WHERE grant_id=?", (original.contract_id,))
+        task_id = snapshot.jobs[0].job_id
+        completed = {"status": "succeeded", "summary": "verified prior work",
+                     "evidence": [{"kind": "synthetic", "digest": "sha256:" + "e" * 64}],
+                     "cost": 0.0, "progress_key": "done", "handoff": None}
+        encoded = json.dumps(completed, sort_keys=True, separators=(",", ":"))
+        evidence_digest = "sha256:" + hashlib.sha256(json.dumps(
+            completed["evidence"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        db.execute("UPDATE apl_authorized_run_tasks SET status='completed',outcome_json=?,evidence_digest=? WHERE run_id=(SELECT run_id FROM apl_authorized_runs WHERE grant_id=?) AND job_id=?",
+                   (encoded, evidence_digest, original.contract_id, task_id))
+    resolver = LocalExecutionContractResolver(contract_store=store, cycle_store=cycles,
+        workspace_resolver=Workspaces(), executor_id="synthetic", executor_version="test-v1")
+    service = LocalAuthorizedExecutionService(cycle_store=cycles, execution_store=store,
+        resolver=resolver, controller=SimpleNamespace(start=lambda *_a, **_k: {}),
+        workspace_resolver=Workspaces())
+    successor = service.create_successor(contract_id=original.contract_id,
+        operation_id="expired-next",
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+        limits=grant.limits, task_limits=TaskExecutionLimits(1, 20, 0.5),
+        financial_policy=grant.budget_policy)
+    predecessor_run = store.run_for_contract(original.contract_id)
+    successor_grant = successor.authorization
+    successor_run_id = store.create_successor_run(predecessor_run["run_id"], successor_grant)
+    assert store.create_successor_run(predecessor_run["run_id"], successor_grant) == successor_run_id
+    successor_run = store.load(successor_run_id)
+    assert successor_run["tasks"][0]["status"] == "completed"
+    assert successor_run["tasks"][0]["operation_id"] != predecessor_run["tasks"][0]["operation_id"]
+    assert successor.successor_of == original.contract_id
+    assert successor.renewal_evidence[0] == "objective:" + original.objective_digest
+    assert successor.renewal_evidence[2] == "plan:" + original.authorization.accepted_plan_digest
+    assert len(successor.renewal_evidence) == 9
+    assert store.load_local_contract(original.contract_id)[0] == original
 
 
 def test_local_execution_cancel_revokes_contract_and_requests_run_cancellation(tmp_path):

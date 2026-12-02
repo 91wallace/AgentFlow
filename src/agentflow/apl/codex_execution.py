@@ -32,6 +32,109 @@ class CodexExecutionError(RuntimeError):
     """The Codex bridge rejected a grant, workspace, or process result."""
 
 
+def _gate_failure_diagnostic(path: Path) -> dict | None:
+    prefix = "AGENTFLOW_GATE_DIAGNOSTIC:"
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
+            return None
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for line in reversed(lines):
+        if not line.startswith(prefix):
+            continue
+        try:
+            value = json.loads(line[len(prefix):])
+        except (ValueError, TypeError):
+            return None
+        if (type(value) is dict and value.get("schema_version") == 1
+                and value.get("kind") in {"check_failed", "artifact_check_failed", "check_timeout"}
+                and type(value.get("effects")) is list):
+            effects = [item for item in value["effects"] if type(item) is dict
+                       and item.get("effect_status") in {"missing", "inconclusive"}]
+            return {"kind": value["kind"], "check_id": value.get("check_id", ""),
+                    "effects": effects, "details": value.get("details", {})}
+    return None
+
+
+def _codex_process_evidence(stdout_path: Path, spec, request) -> dict:
+    """Persist sanitized invocation/session facts, never conversational JSONL."""
+    event_types = []
+    item_types = []
+    tool_calls = []
+    turn_completed = False
+    token_usage = None
+    session_ids = []
+    parse_status = "complete"
+    malformed_lines = 0
+    try:
+        for line in stdout_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                malformed_lines += 1
+                parse_status = "partial_invalid_jsonl"
+                continue
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                malformed_lines += 1
+                parse_status = "partial_invalid_jsonl"
+                continue
+            event_types.append(event["type"])
+            turn_completed |= event["type"] == "turn.completed"
+            if event["type"] == "turn.completed":
+                usage = event.get("usage")
+                fields = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                          "output_tokens", "reasoning_output_tokens")
+                if isinstance(usage, dict) and all(
+                        type(usage.get(name)) is int and usage[name] >= 0 for name in fields):
+                    token_usage = {name: usage[name] for name in fields}
+            item = event.get("item")
+            if isinstance(item, dict) and isinstance(item.get("type"), str):
+                item_type = item["type"]
+                item_types.append(item_type)
+                if item_type in {"command_execution", "mcp_tool_call", "tool_call"}:
+                    label = item.get("name")
+                    if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", label):
+                        label = item_type
+                    call = {"event_type": event["type"], "item_type": item_type,
+                            "tool": label}
+                    if isinstance(item.get("status"), str):
+                        call["status"] = item["status"][:80]
+                    tool_calls.append(call)
+            if event["type"] == "thread.started" and isinstance(event.get("thread_id"), str):
+                session_ids.append(event["thread_id"])
+    except (OSError, UnicodeError, ValueError):
+        parse_status = "unreadable_or_invalid_jsonl"
+    unique_sessions = set(session_ids)
+    session_hash = ("sha256:" + hashlib.sha256(session_ids[0].encode("utf-8")).hexdigest()
+                    if len(session_ids) == 1 and len(unique_sessions) == 1 else None)
+    ephemeral = (request.session_mode == "isolated_review"
+                 and "fresh-ephemeral-session" in spec.capabilities
+                 and "resume-not-used" in spec.capabilities)
+    return {
+        "operation_id": request.operation_id,
+        "session_identity_sha256": session_hash,
+        "session_status": ("verified_local_controls" if ephemeral and session_hash
+                           else "unverified"),
+        "resume_used": False,
+        "requested_profile": ("codex_exec_ephemeral" if request.session_mode == "isolated_review"
+                              else "codex_exec_default"),
+        "canonical_cwd": str(spec.cwd.resolve()),
+        "workspace_authorized": True,
+        "effective_sandbox": spec.effective_sandbox,
+        "event_parse_status": parse_status,
+        "malformed_intermediate_event_count": malformed_lines,
+        "turn_completed": turn_completed,
+        "token_usage": token_usage,
+        "token_usage_state": "measured" if token_usage is not None else "unavailable",
+        "event_types": event_types,
+        "item_types": item_types,
+        "tool_calls": tool_calls,
+    }
+
+
 @dataclass(frozen=True)
 class PinnedWorkspace:
     path: Path
@@ -232,7 +335,11 @@ class PlanGateAcceptanceVerifier:
                     status = "fail"
                 else:
                     status = "inconclusive"
-                gate_results.append({
+                diagnostic = (_gate_failure_diagnostic(Path(runtime_result.stderr_path))
+                              if not passed else None)
+                if diagnostic and diagnostic["kind"] == "check_timeout":
+                    status = "inconclusive"
+                gate_result = {
                     "gate_id": gate.gate_id, "status": status, "reason": reason,
                     "validator_id": validator.validator_id, "validator_version": validator.version,
                     "validator_digest": validator.digest, "snapshot_digest": snapshot_digest,
@@ -242,7 +349,12 @@ class PlanGateAcceptanceVerifier:
                     "stdout_path": str(runtime_result.stdout_path),
                     "stderr_path": str(runtime_result.stderr_path),
                     "artifacts_status": "verified_by_allowlisted_gate" if passed else "not_verified",
-                })
+                }
+                if diagnostic is not None:
+                    gate_result["failure_diagnostic"] = diagnostic
+                    if any(item.get("effect_status") == "missing" for item in diagnostic["effects"]):
+                        gate_result["effect_status"] = "missing"
+                gate_results.append(gate_result)
                 if status != "pass":
                     break
         return gate_results
@@ -529,6 +641,7 @@ class AuthorizedJobExecutor:
                                    approval="never"),
             acceptance_criteria=criteria,
             workspace_id=grant.workspace_id,
+            session_mode="isolated_review" if grant.executor_id == "codex" else "default",
         )
         spec = self.adapter.prepare_task(request)
         if (spec.adapter_name != grant.executor_id
@@ -558,6 +671,8 @@ class AuthorizedJobExecutor:
             "provider_id": agent_result.effective_provider_id,
             "model_id": agent_result.effective_model_id,
             "workspace_identity_digest": actual_digest,
+            **({"invocation": _codex_process_evidence(result.stdout_path, spec, request)}
+               if grant.executor_id == "codex" else {}),
         },)
         normalized = self.adapter.normalize_state(agent_result.process_status)
         status = "succeeded" if normalized.value == "succeeded" else (
@@ -582,6 +697,12 @@ class AgentAcceptanceEvidenceValidator:
 
     def validate(self, cycle_id: str, job: JobProposal, outcome: ExecutionOutcome) -> bool:
         return self.evaluate(cycle_id, job, outcome).quality is QualityResult.PASS
+
+    def reconcile_focused_gate_failure(self, cycle_id: str, job: JobProposal,
+                                       outcome: ExecutionOutcome):
+        reconcile = getattr(self.acceptance_verifier,
+                            "reconcile_focused_gate_failure", None)
+        return reconcile(cycle_id, job, outcome) if callable(reconcile) else None
 
     def evaluate(self, cycle_id: str, job: JobProposal,
                  outcome: ExecutionOutcome) -> AcceptanceEvaluation:

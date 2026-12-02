@@ -74,10 +74,11 @@ def _apl_acceptance_policy_digest(plan, choice=None, roles=None, review_policy=N
 @lru_cache(maxsize=1)
 def _review_engine_version():
     from .apl import code_review
+    from . import ccg_integration
     from .git import change_tracker
-    from .review import contracts, context
+    from .review import contracts, context, egm
     return digest({"schema_version": 1, "sources": [hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
-                   for module in (code_review, change_tracker, contracts, context)]})
+                   for module in (code_review, ccg_integration, change_tracker, contracts, context, egm)]})
 
 
 def _role_choice(binding):
@@ -90,11 +91,156 @@ def _role_planner(state_path, request_id, roles, *, timeout=240, idle=300, max_p
     from .agents.factory import create_role_adapter
     from .apl.codex_planner import CodexCLIPlannerAdapter
     from .apl.role_orchestration import JournaledOrchestrator
-    from .state.roles import RoleCallJournal
-    planner = CodexCLIPlannerAdapter(state_path, enabled=True, timeout_seconds=timeout,
-        max_input_bytes=None, max_output_bytes=65536, idle_seconds=idle or None,
-        max_plan_reads=max_plan_reads, agent_adapter=create_role_adapter(roles.orchestrator))
-    return JournaledOrchestrator(RoleCallJournal(state_path), request_id, planner)
+    from .state.roles import RoleCallJournal, request_input
+
+    def make_planner(binding):
+        return CodexCLIPlannerAdapter(state_path, enabled=True, timeout_seconds=timeout,
+            max_input_bytes=None, max_output_bytes=65536, idle_seconds=idle or None,
+            max_plan_reads=max_plan_reads, agent_adapter=create_role_adapter(binding),
+            isolated_session=True)
+
+    journal = RoleCallJournal(state_path)
+    policy = request_input(state_path, request_id).get("orchestrator_transfer_policy", {})
+
+    def transfer_on_quota(error, call_id, generation, kind, call_input):
+        if (not isinstance(error, CodexCLIPlannerAdapter.RateLimitObserved) or not call_id
+                or policy.get("enabled") is not True
+                or generation + 1 >= policy.get("max_attempts", 1)):
+            return None
+        from dataclasses import replace
+        from .agents.discovery import discover_agents
+        from .agents.factory import create_registry, create_role_adapter
+        from .agents.readiness import (OperationalReadinessStore, normalize_model_id,
+            probe_operational_readiness)
+        from .apl.post_spawn_reconciliation import reconcile_post_spawn_failure
+        from .apl.role_selection import binding_for
+        from .context_rehydration import rehydrate_orchestrator_context
+        from .observability import LiveEventBus
+        from .runtime.local import LocalRuntime
+        reports = discover_agents(create_registry())
+        current_generation, current_binding = journal.orchestrator_state(request_id)
+        if current_generation != generation:
+            return None
+        readiness_store = OperationalReadinessStore(state_path)
+        candidates = []
+        for provider_id, model_id in policy.get("authorized_alternatives", ()):
+            norm_model = normalize_model_id(model_id)
+            for report in reports:
+                if report.availability.status != "available" or report.availability.adapter_id == current_binding.agent_id:
+                    continue
+                adapter_id = report.availability.adapter_id
+                adapter_version = report.availability.version or "unknown"
+                if norm_model == "cli-default":
+                    model_ok = True
+                else:
+                    model_ok = any(
+                        (item.provider_id, item.model_id) == (provider_id, model_id)
+                        and item.availability == "available" and not item.availability_is_stale(300)
+                        for item in report.models
+                    )
+                if not model_ok:
+                    continue
+                ready = report.inference_ready or (
+                    readiness_store.latest_valid(adapter_id, adapter_version, provider_id, norm_model) is not None
+                )
+                if not ready:
+                    try:
+                        probe_binding = (binding_for(report, provider="", model="")
+                                         if norm_model == "cli-default"
+                                         else binding_for(report, provider=provider_id, model=model_id))
+                        probe_adapter = create_role_adapter(probe_binding)
+                        probed = probe_operational_readiness(
+                            probe_adapter, LocalRuntime(state_path.parent / "runs"), readiness_store,
+                            adapter_version=adapter_version, provider_id=provider_id,
+                            requested_model=norm_model,
+                        )
+                        ready = probed is not None
+                        if not ready:
+                            LiveEventBus(state_path).emit(request_id, "orchestrator_transfer_candidate_rejected",
+                                payload={"adapter_id": adapter_id, "provider_id": provider_id,
+                                         "model_id": norm_model, "reason": "probe_failed"})
+                    except Exception as exc:
+                        ready = False
+                        LiveEventBus(state_path).emit(request_id, "orchestrator_transfer_candidate_rejected",
+                            payload={"adapter_id": adapter_id, "provider_id": provider_id,
+                                     "model_id": norm_model, "reason": type(exc).__name__})
+                if not ready:
+                    continue
+                try:
+                    target = (binding_for(report, provider="", model="")
+                              if norm_model == "cli-default"
+                              else binding_for(report, provider=provider_id, model=model_id))
+                except ValueError:
+                    continue
+                target = replace(target, selection_authority="authorized_alternative",
+                                 selection_policy_digest=policy["policy_digest"])
+                candidates.append(target)
+        authorized_agents = tuple(dict.fromkeys(target.agent_id for target in candidates))
+        rehydrated = rehydrate_orchestrator_context(state_path, request_id)
+        context_digest = rehydrated["context_digest"]
+        for target in candidates:
+            # Planner runs inference-only without tools; RateLimitObserved is raised only after process exit.
+            rec = reconcile_post_spawn_failure(
+                failure_signature="provider.quota",
+                evidence_refs=(error.evidence_ref,),
+                current_agent_id=current_binding.agent_id,
+                substitute_agent_id=target.agent_id,
+                authorized_agents=authorized_agents,
+                attempt_number=generation + 1,
+                process_terminated=True,
+                no_external_effects_proven=True,
+                task_changes=(),
+                rehydrated_context=rehydrated,
+            )
+            decision = rec.decision
+            if not (decision.retry and decision.safe and decision.authorized):
+                continue
+            decision_record = {
+                "retry": decision.retry, "safe": decision.safe,
+                "authorized": decision.authorized, "strategy_id": decision.strategy_id,
+                "effect_state": rec.effect_state.value,
+            }
+            diagnosis_record = {
+                "failure_signature": "provider.quota",
+                "evidence_refs": [error.evidence_ref],
+            }
+            try:
+                journal.transfer_orchestrator(request_id, target,
+                    expected_generation=generation, source_call_id=call_id,
+                    diagnosis=diagnosis_record, recovery_decision=decision_record,
+                    context_digest=context_digest)
+            except Exception as exc:
+                from .state.contracts import ConflictError
+                if isinstance(exc, ConflictError):
+                    return None
+                raise
+            cycle = None
+            try:
+                import sqlite3
+                with sqlite3.connect(state_path) as db:
+                    row = db.execute("SELECT cycle_id FROM role_cycle_bindings WHERE request_id=?",
+                                     (request_id,)).fetchone()
+                    cycle = row[0] if row else None
+            except sqlite3.Error:
+                pass
+            LiveEventBus(state_path).emit(cycle or request_id, "orchestrator_transferred",
+                payload={"generation": generation + 1, "from": current_binding.agent_id,
+                         "to": target.agent_id, "provider": target.provider, "model": target.model,
+                         "policy_digest": policy["policy_digest"], "source_call_id": call_id,
+                         "context_digest": context_digest})
+            return make_planner(target), rec.rehydrated_context
+        return None
+
+    from .context_rehydration import rehydrate_orchestrator_context
+    generation, _active = journal.orchestrator_state(request_id)
+    initial_context = rehydrate_orchestrator_context(state_path, request_id) if generation > 0 else None
+    return JournaledOrchestrator(journal, request_id, make_planner(roles.orchestrator),
+        transfer_handler=transfer_on_quota, rehydrated_context=initial_context)
+
+
+def _review_timeout_seconds(policy):
+    """Honor the configured review budget up to the existing CLI ceiling."""
+    return min(1800, policy.max_seconds)
 
 
 def _agent_arguments(command, *, init=False):
@@ -224,12 +370,37 @@ def _objective_plan_directory(root: Path, cycle_id: str, fallback: Path) -> Path
 
 
 def main(argv: list[str] | None = None) -> int:
+    command_line = list(sys.argv[1:] if argv is None else argv)
+    if not command_line:
+        from .interactive_session import run_interactive_session
+        return run_interactive_session(Path.cwd(), dispatch=main)
     parser = argparse.ArgumentParser(prog="agentflow")
     parser.add_argument("--version", action="version", version=f"agentflow {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     agents = commands.add_parser("agents", help="descobrir CLIs sem iniciar inferência")
     agents.add_argument("--path", type=Path, default=Path.cwd())
     agents.add_argument("--format", choices=("human", "json"), default="human")
+    roles_cmd = commands.add_parser("roles", help="listar e configurar papéis e alternativas autorizadas")
+    roles_cmd.add_argument("--path", type=Path, default=Path.cwd())
+    roles_cmd.add_argument("--orchestrator", default=None, help="agente ou agente:provider/model")
+    roles_cmd.add_argument("--executor", default=None, help="agente ou agente:provider/model")
+    roles_cmd.add_argument("--reviewer", default=None, help="agente, agente:provider/model ou same")
+    roles_cmd.add_argument("--alternative", action="append", default=[], help="alternativa autorizada provider/model")
+    roles_cmd.add_argument("--save", action="store_true", help="persistir seção [roles] na configuração global")
+    verification = commands.add_parser("check", help="executar verificações determinísticas locais")
+    verification.add_argument("--profile", choices=("quick", "standard", "full"), default="standard")
+    verification.add_argument("--fail-fast", action="store_true")
+    graph = commands.add_parser("graph", help="indexar e consultar o Code Context Graph opcional")
+    graph_sub = graph.add_subparsers(dest="graph_action", required=True)
+    for action in ("index", "status", "search", "context", "dependencies", "impact"):
+        graph_command = graph_sub.add_parser(action)
+        graph_command.add_argument("--path", type=Path, default=Path.cwd())
+        if action == "search":
+            graph_command.add_argument("query")
+            graph_command.add_argument("--limit", type=int, default=20)
+        elif action in {"context", "dependencies", "impact"}:
+            graph_command.add_argument("node_ref")
+            graph_command.add_argument("--limit", type=int, default=50)
     cfg_cmd = commands.add_parser("config", help="gerenciar configuração global de agentes e modelos")
     cfg_sub = cfg_cmd.add_subparsers(dest="config_action")
     cfg_sub.add_parser("show", help="exibir configuração global atual")
@@ -248,10 +419,14 @@ def main(argv: list[str] | None = None) -> int:
     cfg_set.add_argument("--subagent", action="append", default=[], help="papel=agente (ex: research=gemini)")
     cfg_set.add_argument("--adversarial", choices=("on", "off"))
     cfg_set.add_argument("--adversarial-agent", choices=AGENTS)
+    cfg_set.add_argument("--adversarial-provider", default=None)
+    cfg_set.add_argument("--adversarial-model", default=None)
     cfg_set.add_argument("--fallback-policy", choices=("none", "ordered", "same-provider"))
     cfg_set.add_argument("--fallback-models", default=None, help="lista separada por vírgula")
     for name in ("init", "doctor", "plan", "state", "audit", "execute", "cancel", "recover", "cleanup", "workspaces", "git-recover", "checkpoint", "verify-no-changes", "complete", "validate", "validation-state", "validation-cleanup", "approval-preview", "review-status"):
         command = commands.add_parser(name)
+        if name == "plan":
+            command.add_argument("--direct", action="store_true", help="incremental direct planning")
         command.add_argument("--path", type=Path, default=Path.cwd(), help="caminho dentro do repositório Git")
         if name == "init":
             _agent_arguments(command, init=True)
@@ -361,6 +536,15 @@ def main(argv: list[str] | None = None) -> int:
                                      help="instalar em ~/.agents/skills (opção global explícita)")
     codex_skill_install.add_argument("--update", action="store_true",
                                      help="atualizar somente uma Skill AgentFlow gerenciada e inalterada")
+    codex_skill_install.add_argument("--adopt-existing", action="store_true",
+                                     help="adotar diretório existente e salvar arquivos AgentFlow prévios fora das pastas de Skills")
+    integrations = commands.add_parser("integrations", help="integrar Codex e Antigravity ao runtime AgentFlow")
+    integration_commands = integrations.add_subparsers(dest="integrations_command", required=True)
+    integration_install = integration_commands.add_parser("install", help="instalar skills globais dos CLIs")
+    integration_install.add_argument("--global", dest="global_install", action="store_true", required=True)
+    integration_install.add_argument("--update", action="store_true")
+    integration_install.add_argument("--adopt-existing", action="store_true",
+                                      help="adotar diretórios existentes preservando cópias dos artefatos substituídos")
     webauthn_enroll = commands.add_parser(
         "webauthn-enroll", help="removido: use run sem autenticação AgentFlow")
     webauthn_enroll.add_argument("--broker-db", type=Path, required=True,
@@ -379,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
                                    help="confirma explicitamente a revogação")
     apl = commands.add_parser("apl", help="inspecionar ciclos Autonomous Planning Loop")
     apl_commands = apl.add_subparsers(dest="apl_command", required=True)
-    for apl_name in ("start", "status", "history", "inspect", "pause", "resume", "cancel", "next", "submit-result", "replan", "proposals", "accept-plan", "reject-plan", "handoff", "handoff-status", "handoff-resume", "handoff-cancel", "handoff-review", "authorize-plan", "run", "run-status", "run-cancel", "run-resume", "run-pause"):
+    for apl_name in ("start", "status", "history", "inspect", "pause", "resume", "cancel", "next", "submit-result", "replan", "proposals", "accept-plan", "reject-plan", "handoff", "handoff-status", "handoff-resume", "handoff-cancel", "handoff-review", "authorize-plan", "run", "run-status", "run-cancel", "run-resume", "run-pause", "checklist", "intervention", "intervention-resolve"):
         apl_command = apl_commands.add_parser(apl_name)
         apl_command.add_argument("--path", type=Path, default=Path.cwd(), help="caminho dentro do repositório Git")
         if apl_name == "start":
@@ -390,7 +574,8 @@ def main(argv: list[str] | None = None) -> int:
         elif apl_name not in {"status", "proposals", "accept-plan", "reject-plan",
                               "handoff", "handoff-status", "handoff-resume", "handoff-cancel",
                               "handoff-review", "authorize-plan", "run", "run-status",
-                              "run-cancel", "run-resume", "run-pause"}:
+                              "run-cancel", "run-resume", "run-pause", "checklist",
+                              "intervention", "intervention-resolve"}:
             apl_command.add_argument("--cycle-id", required=True)
         if apl_name == "submit-result":
             apl_command.add_argument("--attempt-id", required=True,
@@ -451,6 +636,20 @@ def main(argv: list[str] | None = None) -> int:
                                      help=argparse.SUPPRESS)
         if apl_name in {"run-status", "run-cancel", "run-resume", "run-pause"}:
             apl_command.add_argument("--run-id", required=True)
+        if apl_name == "checklist":
+            apl_command.add_argument("--run-id", required=True)
+            apl_command.add_argument("--since-seq", type=int, default=0)
+            apl_command.add_argument("--since-apl-event-id", type=int, default=0)
+            apl_command.add_argument("--watch", action="store_true", help="poll events and print incremental JSON lines")
+            apl_command.add_argument("--interval", type=float, default=1.0)
+        if apl_name in {"intervention", "intervention-resolve"}:
+            apl_command.add_argument("--run-id", required=True)
+        if apl_name == "intervention-resolve":
+            apl_command.add_argument("--decision", required=True,
+                                     choices=("retain-blocked", "supersede", "effects-reconciled-safe"))
+            apl_command.add_argument("--reason", required=True)
+            apl_command.add_argument("--evidence", action="append", default=[],
+                                     help="path or digest for operator-collected reconciliation evidence")
         if apl_name == "run-resume":
             apl_command.add_argument("--idle-seconds", type=_idle_value, default=300)
             apl_command.add_argument("--invoker-agent", choices=AGENTS,
@@ -467,7 +666,10 @@ def main(argv: list[str] | None = None) -> int:
             apl_command.add_argument("--planner-max-output-bytes", type=int, default=65536)
     resources = ExitStack()
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(command_line)
+        if args.command == "check":
+            from .verification import main as verification_main
+            return verification_main(("--profile", args.profile, *( ("--fail-fast",) if args.fail_fast else () )))
         if args.command == "review-status":
             from .state.review import inspect_review
             root = repository_root(args.path.resolve())
@@ -477,12 +679,51 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "mcp":
             from .mcp_server import serve_stdio
             return serve_stdio(args.path.resolve())
+        if args.command == "graph":
+            from .ccg_integration import CodeGraphService
+            service = CodeGraphService(args.path.resolve())
+            if args.graph_action == "index":
+                result = service.update()
+            elif args.graph_action == "status":
+                result = service.status()
+            elif args.graph_action == "search":
+                result = service.search(args.query, limit=args.limit)
+            elif args.graph_action == "context":
+                result = service.context(args.node_ref, limit=args.limit)
+            elif args.graph_action == "dependencies":
+                result = service.dependencies(args.node_ref, limit=args.limit)
+            else:
+                result = service.impact(args.node_ref, limit=args.limit)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
         if args.command == "worker":
             from .worker import command as worker_control, inspect as worker_inspect
             result = (worker_inspect(args.path.resolve()) if args.worker_command == "status"
                       else worker_control(args.path.resolve(), args.worker_command, args.run_id))
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 0 if result is not None else 2
+        if args.command == "roles":
+            from .agents.discovery import discover_agents
+            from .agents.factory import create_registry
+            from .global_config import default_global_config, load_global_config, save_global_config
+            from .role_cli import present_inventory
+            config_path = args.path.resolve() / ".agentflow" / "config.toml"
+            config = load_config(config_path) if config_path.is_file() else Config()
+            reports = discover_agents(create_registry(), profiles=config.profiles)
+            present_inventory(reports, sys.stdout)
+            if args.save:
+                cfg = load_global_config() or default_global_config()
+                roles_cfg = dict(cfg.roles)
+                for key in ("orchestrator", "executor", "reviewer"):
+                    val = getattr(args, key)
+                    if val is not None:
+                        roles_cfg[key] = val
+                if args.alternative:
+                    roles_cfg["authorized_alternatives"] = list(args.alternative)
+                cfg.roles = roles_cfg
+                saved = save_global_config(cfg)
+                print(f"Papéis salvos em {saved}")
+            return 0
         if args.command == "agents":
             from .agents.discovery import discover_agents
             from .agents.factory import create_registry
@@ -504,14 +745,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command in {"run", "start"} or (args.command == "apl" and args.apl_command in {"run", "run-resume"}):
             if args.managed:
-                operation_id = (args.operation_id if args.apl_command == "run" else
-                                "resume:" + args.run_id if args.apl_command == "run-resume" else args.operation_id)
+                if args.command in {"run", "start"}:
+                    operation_id = args.operation_id
+                else:
+                    operation_id = (args.operation_id if args.apl_command == "run" else
+                                    "resume:" + args.run_id if args.apl_command == "run-resume" else "")
                 if not operation_id:
                     raise StateError("managed_execution_requires_explicit_operation_id")
                 from .worker import launch as launch_managed
                 command_args = list(argv) if argv is not None else sys.argv[1:]
                 command_args = [part for part in command_args if part != "--managed"]
-                if args.apl_command == "run-resume":
+                if args.command == "apl" and args.apl_command == "run-resume":
                     operation_id = args.run_id
                 result = launch_managed(args.path, command_args, operation_id=operation_id)
                 print(json.dumps({"event": "managed_run_queued", **result}, sort_keys=True), flush=True)
@@ -565,6 +809,14 @@ def main(argv: list[str] | None = None) -> int:
             from .apl import SQLiteCycleStore, SupervisedCycleService
             from .apl import SQLiteAuthorizedExecutionStore
             state_path = root / ".agentflow" / "state.sqlite3"
+            # `run` is a valid first runtime operation after repository init;
+            # ensure the shared AgentFlow state schemas exist before APL opens
+            # its namespaced tables. SQLiteStore performs additive migrations.
+            from .state.sqlite import SQLiteStore
+            with SQLiteStore(state_path, execution=True, git=True, validation=True,
+                             agent_models=True, sdd=True, roles=True, review=True,
+                             workers=True):
+                pass
             roles = None
             review_limits_changed = (args.review_max_corrections, args.review_max_calls, args.review_max_seconds,
                                      args.review_max_payload_bytes, args.review_no_progress_limit) != (2, 8, 600, 524288, 1)
@@ -588,10 +840,32 @@ def main(argv: list[str] | None = None) -> int:
                     max_corrections=args.review_max_corrections, max_calls=args.review_max_calls,
                     max_seconds=args.review_max_seconds, max_payload_bytes=args.review_max_payload_bytes,
                     no_progress_limit=args.review_no_progress_limit)
+                from .global_config import load_global_config
+                global_cfg = load_global_config()
+                transfer_policy = {"enabled": False, "policy_digest": "",
+                                   "authorized_alternatives": []}
+                if global_cfg is not None and global_cfg.model_routing:
+                    route_cfg = global_cfg.model_routing
+                    from .agents.routing_policy import ModelRoutingPolicy
+                    route_policy = ModelRoutingPolicy(
+                        str(route_cfg.get("id", "runtime-routing")), 1,
+                        bool(route_cfg.get("enabled", False)),
+                        tuple(route_cfg.get("required_capabilities", ())),
+                        tuple(route_cfg.get("excluded_failure_classes", ())),
+                        tuple(route_cfg.get("escalation_evidence_ids", ())),
+                        int(route_cfg.get("max_attempts", 1)), route_cfg.get("max_tokens"),
+                        route_cfg.get("max_latency_seconds"), route_cfg.get("max_cost"),
+                        route_cfg.get("currency"), route_cfg.get("authorization_required", True),
+                        tuple(tuple(pair) for pair in route_cfg.get("authorized_alternatives", ())))
+                    transfer_policy = {"enabled": route_policy.enabled,
+                        "policy_digest": route_policy.policy_digest,
+                        "max_attempts": route_policy.max_attempts,
+                        "authorized_alternatives": [list(pair) for pair in route_policy.authorized_alternatives]}
                 legacy_input = dict(input_data)
                 input_data["review_policy"] = asdict(review_policy)
                 if review_policy.mode == "automatic":
                     input_data["review_engine"] = _review_engine_version()
+                input_data["orchestrator_transfer_policy"] = transfer_policy
                 role_request_id = hashlib.sha256((str(root.resolve()) + "\0" +
                     (args.operation_id or digest(input_data))).encode()).hexdigest()[:32]
                 reports = discover_agents(create_registry(), profiles=config.profiles)
@@ -610,15 +884,23 @@ def main(argv: list[str] | None = None) -> int:
                         if explicit_value is not None and explicit_value != legacy_value:
                             raise ConfigError("executor_selection_arguments_conflict")
                         requested["executor"][field] = legacy_value
-                from .global_config import load_global_config
-                global_cfg = load_global_config()
                 if global_cfg is not None:
+                    from .global_config import parse_alternative_spec, parse_role_spec
                     role_defaults = {
                         "orchestrator": global_cfg.orchestrator,
                         "executor": global_cfg.worker_default,
                     }
                     if global_cfg.adversarial_enabled and global_cfg.adversarial.agent:
                         role_defaults["reviewer"] = global_cfg.adversarial
+                    for role_name in ("orchestrator", "executor", "reviewer"):
+                        if role_name in global_cfg.roles:
+                            parsed = parse_role_spec(global_cfg.roles[role_name])
+                            if requested[role_name]["agent"] is None:
+                                requested[role_name]["agent"] = parsed["agent"]
+                                if requested[role_name]["provider"] is None and parsed["provider"]:
+                                    requested[role_name]["provider"] = parsed["provider"]
+                                if requested[role_name]["model"] is None and parsed["model"]:
+                                    requested[role_name]["model"] = parsed["model"]
                     for role_name, cfg_role in role_defaults.items():
                         if requested[role_name]["agent"] is None and cfg_role.agent:
                             requested[role_name]["agent"] = cfg_role.agent
@@ -628,12 +910,17 @@ def main(argv: list[str] | None = None) -> int:
                                 requested[role_name]["model"] = cfg_role.model
                     if requested["reviewer"]["agent"] is None and not global_cfg.adversarial_enabled:
                         requested["reviewer"]["agent"] = "same"
+                    if global_cfg.roles.get("authorized_alternatives") and not transfer_policy.get("authorized_alternatives"):
+                        transfer_policy["authorized_alternatives"] = [
+                            list(parse_alternative_spec(alt)) for alt in global_cfg.roles["authorized_alternatives"]
+                        ]
                 with RoleConfigurationStore(state_path) as role_store:
                     # Existing v8 requests retain their original immutable policy.
                     legacy_id = hashlib.sha256((str(root.resolve()) + "\0" +
                         (args.operation_id or digest(legacy_input))).encode()).hexdigest()[:32]
                     old = role_store.db.execute("SELECT input_json FROM role_requests WHERE request_id=?", (legacy_id,)).fetchone()
-                    if args.review_mode is None and review_policy == ReviewPolicy() and old and old[0] == canonical(legacy_input):
+                    if (not transfer_policy["enabled"] and args.review_mode is None
+                            and review_policy == ReviewPolicy() and old and old[0] == canonical(legacy_input)):
                         input_data, role_request_id = legacy_input, legacy_id
                     role_store.request(role_request_id, input_data)
                     role_store.record_inventory(role_request_id, [asdict(report) for report in reports])
@@ -679,14 +966,44 @@ def main(argv: list[str] | None = None) -> int:
                 # Also covers a matching pre-existing plan reused by initial_planning.
                 # A TaskSourcePlanner wraps only initial decomposition, not decisions.
                 decision_planner = planner.planner if task_source is not None else planner
-                decision_planner.inspect_plan(plan)
+                reused_decision = None
+                if ready_plan is not None:
+                    from .state.roles import RoleCallJournal
+                    envelope = {"objective": plan.specification.objective,
+                                "spec_digest": plan.spec_digest,
+                                "tasks_digest": plan.tasks_digest,
+                                "tasks": [asdict(task) for task in plan.tasks]}
+                    journal = RoleCallJournal(state_path)
+                    prior_request_id = plan_directory.name
+                    reused_decision = (journal.completed_call(
+                        prior_request_id, "provided_plan", envelope)
+                        if prior_request_id.isalnum() else None)
+                    if reused_decision is None:
+                        prior = journal.completed_call_for_input("provided_plan", envelope)
+                        if prior is not None:
+                            prior_request_id, reused_decision = prior
+                    if reused_decision is not None:
+                        from .apl.role_orchestration import JournaledOrchestrator
+                        decision = JournaledOrchestrator._validate_decision(reused_decision)
+                        with RoleConfigurationStore(state_path) as role_store:
+                            role_store.call(role_request_id, "accepted_plan_reused", {
+                                "source_request_id": prior_request_id,
+                                "spec_digest": plan.spec_digest,
+                                "tasks_digest": plan.tasks_digest,
+                            }, lambda: {"status": "reused", "decision": decision["decision"]})
+                        if decision["decision"] != "CONTINUE":
+                            raise StateError("orchestrator_blocked_plan")
+                if reused_decision is None:
+                    decision_planner.inspect_plan(plan)
             if master_reference is not None:
                 master_reference.verify()
             if not plan.tasks or any(not task.gates or not task.acceptance_criteria
                                      or not task.versioned_paths for task in plan.tasks):
                 raise StateError("objective_run_requires_tasks_scopes_and_independent_acceptance_gates")
-            with ExecutionStore(state_path) as core_store:
-                core_store.import_plan(plan)
+            # Objective plans are scoped by their immutable APL cycle/run IDs.
+            # Do not import them into the legacy project-wide task registry:
+            # that registry intentionally preserves historical task identities
+            # for a single active plan, while objective plans may be independent.
             cycle_store = SQLiteCycleStore(state_path)
             scope = tuple(sorted({path for task in plan.tasks for path in task.versioned_paths}))
             scope += ("network:unconfined",)
@@ -745,48 +1062,29 @@ def main(argv: list[str] | None = None) -> int:
             from .codex_skill import install_codex_skill
             result = install_codex_skill(
                 workspace=args.path.resolve(), global_install=args.global_install,
-                update=args.update, python_executable=sys.executable)
+                update=args.update, adopt_existing=args.adopt_existing,
+                python_executable=sys.executable)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+        if args.command == "integrations" and args.integrations_command == "install":
+            from .codex_skill import install_antigravity_skill, install_codex_skill
+            result = {"codex": install_codex_skill(
+                workspace=args.path if hasattr(args, "path") else Path.cwd(),
+                global_install=True, update=args.update,
+                adopt_existing=args.adopt_existing, python_executable=sys.executable),
+                "antigravity": install_antigravity_skill(update=args.update,
+                    adopt_existing=args.adopt_existing, python_executable=sys.executable)}
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 0
         if args.command == "init":
-            from .agents.discovery import discover_agents
-            from .agents.factory import create_registry
-            from .global_config import (RoleModelConfig, default_global_config,
-                                        global_config_path, load_global_config,
-                                        save_global_config)
-            interactive = sys.stdin.isatty() and not args.non_interactive
-            global_cfg = load_global_config()
-            if global_cfg is None:
-                reports = discover_agents(create_registry())
-                available = [r.descriptor.adapter_id for r in reports if r.availability.status == "available"]
-                preferred = args.agent or args.invoker_agent or (available[0] if available else "codex")
-                if interactive:
-                    print("Nenhuma configuração global encontrada. Iniciando assistente de configuração.")
-                    print(f"Agentes detectados no ambiente: {', '.join(available) if available else 'nenhum (usando padrão codex)'}")
-                    chosen_orch = input(f"Agente do orquestrador [{preferred}]: ").strip() or preferred
-                    chosen_worker = input(f"Agente padrão dos workers [{chosen_orch}]: ").strip() or chosen_orch
-                    global_cfg = default_global_config(chosen_orch)
-                    global_cfg.worker_default = RoleModelConfig(agent=chosen_worker)
-                else:
-                    global_cfg = default_global_config(preferred)
-                save_global_config(global_cfg)
-            elif interactive and not args.keep_global:
-                print("Foi encontrada uma configuração global do AgentFlow.\n")
-                print("Deseja manter a configuração atual de agentes e modelos?")
-                print("1. Manter configuração global (padrão)")
-                print("2. Alterar configuração")
-                choice = input("Escolha [1]: ").strip() or "1"
-                if choice == "2":
-                    chosen_orch = input(f"Agente do orquestrador [{global_cfg.orchestrator.agent}]: ").strip() or global_cfg.orchestrator.agent
-                    chosen_worker = input(f"Agente padrão dos workers [{global_cfg.worker_default.agent}]: ").strip() or global_cfg.worker_default.agent
-                    global_cfg.orchestrator = RoleModelConfig(agent=chosen_orch)
-                    global_cfg.worker_default = RoleModelConfig(agent=chosen_worker)
-                    save_global_config(global_cfg)
-            effective_init_agent = args.agent or args.invoker_agent or global_cfg.orchestrator.agent
+            # Init is project setup only. Global preferences are managed by
+            # `agentflow config`; initialization must not discover providers,
+            # prompt, or write user-level state.
+            effective_init_agent = args.agent or args.invoker_agent
             root, created = initialize(args.path, agent=effective_init_agent)
             print(f"{root}: configuração {'criada' if created else 'existente; sem alterações'}")
             config = load_config(root / ".agentflow" / "config.toml")
-            print(f"Agente: {config.effective_agent}; runtime: {config.runtime}. Global: {global_config_path()}")
+            print(f"Agente: {config.effective_agent}; runtime: {config.runtime}.")
             print("Próximo: agentflow run" if (root / "TASKS.json").is_file()
                   else 'Próximo: agentflow run "<objetivo>" ou crie TASKS.json e use agentflow run')
             return 0
@@ -851,6 +1149,13 @@ def main(argv: list[str] | None = None) -> int:
                     cfg.adversarial_enabled = args.adversarial == "on"
                 if args.adversarial_agent:
                     cfg.adversarial = RoleModelConfig(agent=args.adversarial_agent)
+                if args.adversarial_provider is not None or args.adversarial_model is not None:
+                    cfg.adversarial = RoleModelConfig(
+                        agent=cfg.adversarial.agent or cfg.worker_default.agent,
+                        provider=args.adversarial_provider if args.adversarial_provider is not None else cfg.adversarial.provider,
+                        model=args.adversarial_model if args.adversarial_model is not None else cfg.adversarial.model,
+                    )
+                    cfg.adversarial_enabled = True
                 if args.fallback_policy:
                     cfg.fallback_policy = args.fallback_policy
                 if args.fallback_models is not None:
@@ -885,12 +1190,51 @@ def main(argv: list[str] | None = None) -> int:
                 raise StateError("banco operacional não existe; nenhum ciclo APL encontrado")
             if args.apl_command == "start":
                 plan = load_plan(root / ".agentflow")
-                with ExecutionStore(state_path) as core_store:
-                    core_store.import_plan(plan)
+                # The supervised APL cycle snapshots its own plan and task IDs.
+                # Keep the legacy project task registry and its history intact.
                 store = SQLiteCycleStore(state_path)
                 service = SupervisedCycleService(store, state_path)
                 cycle = service.start(plan, args.objective, tuple(args.scope))
                 print(f"Ciclo supervisionado criado: {cycle.cycle_id} ({cycle.state.value}); jobs={len(cycle.jobs)}")
+                return 0
+            if args.apl_command == "checklist":
+                from .observability import LiveEventBus
+                import time
+                bus = LiveEventBus(state_path)
+                cursor = args.since_seq
+                apl_cursor = args.since_apl_event_id
+                while True:
+                    view = bus.checklist(args.run_id, since_seq=cursor,
+                                         since_apl_event_id=apl_cursor)
+                    print(json.dumps(view, ensure_ascii=False, sort_keys=True), flush=True)
+                    cursor = view["next_seq"]
+                    apl_cursor = view["next_apl_event_id"]
+                    if not args.watch or view["status"] not in {"ready", "running"}:
+                        return 0
+                    time.sleep(max(0.2, min(args.interval, 30.0)))
+            if args.apl_command in {"intervention", "intervention-resolve"}:
+                from .apl import SQLiteAuthorizedExecutionStore
+                execution = SQLiteAuthorizedExecutionStore(str(state_path), initialize=False)
+                report = execution.load(args.run_id)
+                relevant = [event for event in report["events"]
+                            if event["event_type"].startswith("ifr.")]
+                if args.apl_command == "intervention":
+                    print(json.dumps({"run_id": args.run_id, "status": report["status"],
+                                      "reason": report["reason"], "tasks": report["tasks"],
+                                      "ifr_events": relevant}, ensure_ascii=False, sort_keys=True))
+                    return 0
+                if args.decision == "effects-reconciled-safe" and not args.evidence:
+                    raise StateError("effects_reconciled_safe_requires_evidence_reference")
+                execution.record_ifr_event(
+                    args.run_id, None, "ifr.operator_decision",
+                    {"decision": args.decision, "reason": args.reason[:1024],
+                     "evidence_refs": [str(item)[:1024] for item in args.evidence[:20]],
+                     "state_changed": False, "effects_reconciled": False},
+                    now=datetime.now(timezone.utc).isoformat())
+                print(json.dumps({"run_id": args.run_id, "decision": args.decision,
+                                  "state_changed": False,
+                                  "note": "decision recorded; execution state remains governed by IFR recovery"},
+                                 sort_keys=True))
                 return 0
             store = SQLiteCycleStore(state_path, initialize=args.apl_command in {"replan", "proposals", "accept-plan", "reject-plan"})
             service = SupervisedCycleService(store, state_path)
@@ -916,6 +1260,7 @@ def main(argv: list[str] | None = None) -> int:
                                       "cancel_requested": execution_store.cancel_requested(args.run_id),
                                       "dispatch_enabled": False}, sort_keys=True))
                     return 0 if revoked or execution_store.cancel_requested(args.run_id) else 2
+                from .worker import supervisor_status
                 print(json.dumps({
                     "run_id": run["run_id"], "cycle_id": run["cycle_id"],
                     "executor": binding["executor_id"], "executor_version": binding["executor_version"],
@@ -936,6 +1281,7 @@ def main(argv: list[str] | None = None) -> int:
                                "process_identity_recorded": bool(item["process_identity_json"])}
                               for item in run["tasks"]],
                     "dispatch_enabled": run["status"] in {"ready", "running"},
+                    "supervisor": supervisor_status(root, run_id=args.run_id),
                 }, ensure_ascii=False, sort_keys=True))
                 return 0
             if args.apl_command in {"run", "run-resume"}:
@@ -1050,8 +1396,46 @@ def main(argv: list[str] | None = None) -> int:
                     f"{os.path.normcase(str(root_real))}\0{info.st_dev}:{info.st_ino}".encode()).hexdigest()
                 workspace_id = "local-" + hashlib.sha256(
                     f"{plan.specification.project_id}:{workspace_identity}".encode()).hexdigest()[:24]
-                pinned = PinnedWorkspace(root_real, plan.specification.project_id,
-                                         workspace_id, workspace_identity)
+                execution_root = root_real
+                tracker = None
+                if review_config and review_config["mode"] == "automatic":
+                    from .git.change_tracker import GitChangeTracker, OperationalWorkspace
+                    source_tracker = GitChangeTracker(resources.enter_context(GitLocalProvider()), root_real)
+                    if args.apl_command == "run-resume":
+                        bound_path = Path(authorization["workspace_path"]).resolve(strict=True)
+                        if bound_path == root_real:
+                            # Resume must retain the workspace identity pinned
+                            # by the persisted grant, even if this run itself
+                            # has already produced dirty source files.
+                            tracker = source_tracker
+                        else:
+                            operational_root = (root_real / ".agentflow" / "operational-workspaces"
+                                                / cycle_id / "workspace").resolve(strict=False)
+                            if bound_path != operational_root:
+                                raise StateError("local_execution_contract_workspace_path_unexpected")
+                            operational = OperationalWorkspace(source_tracker, bound_path, cycle_id)
+                            tracker = operational
+                            execution_root = operational.path
+                    else:
+                        source_snapshot = source_tracker.capture()
+                        scope_paths = tuple(snapshot.authorized_scope)
+                        scoped_dirty = [name for name in source_snapshot["dirty"]
+                                        if OperationalWorkspace._within_scope(name, scope_paths)]
+                        if scoped_dirty:
+                            operational = OperationalWorkspace(
+                                source_tracker,
+                                root_real / ".agentflow" / "operational-workspaces" / cycle_id / "workspace",
+                                cycle_id)
+                            operational.prepare(scope_paths)
+                            tracker = operational
+                            execution_root = operational.path
+                        else:
+                            tracker = source_tracker
+                execution_info = execution_root.stat()
+                execution_identity = "sha256:" + hashlib.sha256(
+                    f"{os.path.normcase(str(execution_root))}\0{execution_info.st_dev}:{execution_info.st_ino}".encode()).hexdigest()
+                pinned = PinnedWorkspace(execution_root, plan.specification.project_id,
+                                         workspace_id, execution_identity)
 
                 class CurrentWorkspaceResolver:
                     def resolve(self, candidate_cycle_id):
@@ -1076,31 +1460,89 @@ def main(argv: list[str] | None = None) -> int:
                     task_timeout_seconds=(task_timeout if args.apl_command == "run"
                                           else min(1800, max(1, int(max_seconds)))))
                 validator = CodexAcceptanceEvidenceValidator(PlanGateAcceptanceVerifier(
-                    plan=plan, workspace=root_real, authorized_scope=snapshot.authorized_scope,
+                    plan=plan, workspace=execution_root, authorized_scope=snapshot.authorized_scope,
                     evidence_directory=root / ".agentflow" / "acceptance-evidence",
                     allow_unconfined_network=True))
                 if review_config and review_config["mode"] == "automatic":
                     from .apl.code_review import ReviewedJobExecutor, ReviewAcceptanceValidator
                     from .apl.codex_planner import CodexCLIPlannerAdapter
-                    from .git.change_tracker import GitChangeTracker
+                    from .ccg_integration import CodeGraphService
+                    from .global_config import load_global_config
                     from .review.contracts import ReviewPolicy
                     from .state.review import ReviewJournal, ReviewStore
                     from .state.roles import RoleCallJournal
                     with ReviewStore(state_path):
                         pass
-                    tracker = GitChangeTracker(resources.enter_context(GitLocalProvider()), root_real)
+                    if tracker is None:
+                        raise StateError("git_review_tracker_unavailable")
                     review_journal = ReviewJournal(state_path)
                     policy = ReviewPolicy(**review_config)
                     def review_client(binding):
                         return CodexCLIPlannerAdapter(state_path, enabled=True,
-                            timeout_seconds=min(options["planner_timeout"], policy.max_seconds),
-                            max_input_bytes=None, max_output_bytes=65536,
+                            # Review has its own budget; planner_timeout is for
+                            # Elephant and can be too short for a large artifact review.
+                            timeout_seconds=_review_timeout_seconds(policy),
+                            # AGY's stream-json contains per-token events; the prior
+                            # 64 KiB cap truncated valid structured review replies.
+                            max_input_bytes=None, max_output_bytes=262144,
                             idle_seconds=options["idle_seconds"] or None,
-                            agent_adapter=create_role_adapter(binding))
+                            agent_adapter=create_role_adapter(binding), isolated_session=True)
+                    reviewer_client = review_client(selected_roles.reviewer)
+                    global_cfg = load_global_config()
+                    if global_cfg is not None and global_cfg.adversarial_enabled:
+                        selected = selected_roles.reviewer
+                        adversarial = global_cfg.adversarial
+                        if (not global_cfg.adversarial_independent
+                                or (selected.agent_id, selected.provider, selected.model)
+                                != (adversarial.agent, adversarial.provider, adversarial.model)):
+                            raise StateError("goldfish_reviewer_binding_mismatch")
+                        from .observability import LiveEventBus
+                        from .review.egm import GoldfishGitReviewClient
+                        from .subagent_dispatcher import SubagentDispatcher
+                        from .capability_router import CapabilityRouter
+                        from .autonomous_runtime import AutonomousRuntime
+                        from .ccg_integration import CodeGraphService
+                        from .agents.discovery import discover_agents
+                        from .agents.factory import create_registry
+                        graph_service = (CodeGraphService(root_real)
+                            if (root_real / ".agentflow" / "codegraph" / "graph.db").is_file()
+                            else None)
+                        context_runtime = (AutonomousRuntime(
+                            root_real, cycle_id, project_id="egm-" + hashlib.sha256(
+                                str(root_real).encode()).hexdigest()[:20],
+                            config=global_cfg,
+                            capability_router=CapabilityRouter.discover(
+                                discover_agents(create_registry()),
+                                additional_capabilities=graph_service.capabilities()
+                                if graph_service else ()),
+                            authorized_scope=snapshot.authorized_scope,
+                            capability_authorization=lambda _task, _agent, cap:
+                                cap in snapshot.authorized_scope,
+                            code_graph=graph_service)
+                            if graph_service else None)
+
+                        def goldfish_context(task_id, packet):
+                            if context_runtime is None:
+                                return None
+                            task_info = packet.get("task", {})
+                            query = str(task_info.get("title") or task_info.get("description")
+                                        or task_id)
+                            return context_runtime.retrieve_egm_context(
+                                "goldfish", task_id,
+                                {"task_id": task_id, "title": query,
+                                 "code_graph_query": query}, operation="context")
+
+                        reviewer_client = GoldfishGitReviewClient(
+                            reviewer_client, SubagentDispatcher(global_cfg),
+                            event_bus=LiveEventBus(state_path), run_id=cycle_id,
+                            min_confidence=policy.min_confidence,
+                            context_provider=goldfish_context)
                     executor = ReviewedJobExecutor(executor, validator, tracker, review_journal,
                         RoleCallJournal(state_path), role_request_id, selected_roles,
-                        review_client(selected_roles.reviewer), review_client(selected_roles.executor), policy,
-                        implementation=review_engine)
+                        reviewer_client, review_client(selected_roles.executor), policy,
+                        implementation=review_engine,
+                        impact_provider=(CodeGraphService(root_real).review_impact
+                            if (root_real / ".agentflow" / "codegraph" / "graph.db").is_file() else None))
                     validator = ReviewAcceptanceValidator(validator, tracker, review_journal, implementation=review_engine)
                 resolver = LocalExecutionContractResolver(
                     contract_store=execution_store, cycle_store=store,
@@ -1115,6 +1557,26 @@ def main(argv: list[str] | None = None) -> int:
                     cycle_store=store, execution_store=execution_store,
                     resolver=resolver, controller=controller,
                     workspace_resolver=CurrentWorkspaceResolver())
+                checklist_watchers = []
+
+                def start_checklist_watch(run_id):
+                    import threading
+                    from .interactive_session import watch_checklist
+                    stop = threading.Event()
+                    watcher = threading.Thread(
+                        target=watch_checklist, args=(root, run_id),
+                        kwargs={"stop": stop},
+                        name=f"agentflow-lec-{run_id[-8:]}", daemon=True)
+                    watcher.start()
+                    checklist_watchers.append((stop, watcher))
+
+                def finish_checklist_watch():
+                    for stop, watcher in checklist_watchers:
+                        watcher.join(timeout=2)
+                        if watcher.is_alive():
+                            stop.set()
+                            watcher.join(timeout=1)
+
                 if args.apl_command == "run":
                     limits = ExecutionLimits(
                         max_jobs, max_attempts, max_seconds, args.max_estimated_cost,
@@ -1127,24 +1589,50 @@ def main(argv: list[str] | None = None) -> int:
                         print(json.dumps({"event": "run_persisted", "run_id": run_id,
                                           "dispatch_started": False}, sort_keys=True),
                               flush=True)
+                        start_checklist_watch(run_id)
 
-                    contract, result = local_service.start(
-                        cycle_id=cycle_id, operation_id=operation_id,
-                        limits=limits, task_limits=task_limits,
-                        financial_policy=FinancialBudgetPolicy(
-                            FinancialBudgetMode.ESTIMATED_COST_ACCEPTED,
-                            args.max_estimated_cost, args.currency.upper()),
-                        expires_at=(datetime.now(timezone.utc)
-                                    + timedelta(seconds=validity_seconds)
-                                    ).isoformat().replace("+00:00", "Z"),
-                        acceptance_policy_digest=policy_digest,
-                        on_run_persisted=announce_persisted_run)
+                    checklist_watchers = []
+                    try:
+                        contract, result = local_service.start(
+                            cycle_id=cycle_id, operation_id=operation_id,
+                            limits=limits, task_limits=task_limits,
+                            financial_policy=FinancialBudgetPolicy(
+                                FinancialBudgetMode.ESTIMATED_COST_ACCEPTED,
+                                args.max_estimated_cost, args.currency.upper()),
+                            expires_at=(datetime.now(timezone.utc)
+                                        + timedelta(seconds=validity_seconds)
+                                        ).isoformat().replace("+00:00", "Z"),
+                            acceptance_policy_digest=policy_digest,
+                            on_run_persisted=announce_persisted_run)
+                    finally:
+                        finish_checklist_watch()
                 else:
                     print(json.dumps({"event": "run_resume_started", "run_id": args.run_id,
                                       "dispatch_started": False}, sort_keys=True), flush=True)
-                    result = local_service.resume(args.run_id)
-                    contract, _ = execution_store.load_local_contract(
-                        execution_store.load(args.run_id)["grant_id"])
+                    start_checklist_watch(args.run_id)
+                    try:
+                        result = local_service.resume(args.run_id)
+                        contract, _ = execution_store.load_local_contract(
+                            execution_store.load(args.run_id)["grant_id"])
+                    except Exception as exc:
+                        if str(exc) != "local_execution_contract_expired":
+                            raise
+                        predecessor = execution_store.load(args.run_id)
+                        old_contract, _ = execution_store.load_local_contract(predecessor["grant_id"])
+                        old_grant = old_contract.authorization
+                        task_values = tuple(value for _job, value in old_grant.task_limits_by_job)
+                        if not task_values or any(value != task_values[0] for value in task_values):
+                            raise StateError("successor_task_limits_not_uniform") from exc
+                        contract_idempotency = "continuity:" + args.run_id
+                        result = local_service.continue_expired(
+                            contract_id=old_contract.contract_id,
+                            operation_id=contract_idempotency,
+                            expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                            limits=old_grant.limits, task_limits=task_values[0],
+                            financial_policy=old_grant.budget_policy)
+                        contract, _ = execution_store.local_contract_for_operation(contract_idempotency)
+                    finally:
+                        finish_checklist_watch()
                 print(json.dumps({
                     "contract_id": contract.contract_id,
                     "executor": choice.agent, "provider": choice.provider or None, "model": choice.model or None,
@@ -1318,6 +1806,10 @@ def main(argv: list[str] | None = None) -> int:
                         print("  " + json.dumps(item, ensure_ascii=False, sort_keys=True))
             return 0
         if args.command == "plan":
+            if args.direct:
+                from .direct_planning import run_direct_planning
+                return run_direct_planning(root, input_fn=input, output_fn=print,
+                                           start_fn=lambda objective: main(["run", "--path", str(root), "--", objective]))
             plan = load_plan(root / ".agentflow")
             print(f"{plan.specification.project_id}: {len(plan.tasks)} tarefas; ordem: {', '.join(plan.order)}")
             return 0

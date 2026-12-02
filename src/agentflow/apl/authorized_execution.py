@@ -173,6 +173,8 @@ class LocalExecutionContract:
     initiated_by: str
     objective_digest: str
     authorization: VerifiedExecutionGrant
+    successor_of: str = ""
+    renewal_evidence: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (not self.contract_id.startswith("apl-contract-")
@@ -180,7 +182,11 @@ class LocalExecutionContract:
                 or self.initiated_by != "explicit_operator_cli"
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", self.objective_digest)
                 or self.authorization.grant_id != self.contract_id
-                or self.authorization.authorization_mode != "local_execution_contract"):
+                or self.authorization.authorization_mode != "local_execution_contract"
+                or (self.successor_of and not self.successor_of.startswith("apl-contract-"))
+                or type(self.renewal_evidence) is not tuple
+                or any(type(item) is not str or not item.strip() for item in self.renewal_evidence)
+                or (bool(self.successor_of) != bool(self.renewal_evidence))):
             raise ValueError("local_execution_contract_invalid")
 
 
@@ -568,6 +574,10 @@ class SQLiteAuthorizedExecutionStore:
                 BEFORE UPDATE OF cycle_id,grant_id,binding_json,binding_digest,plan_json,plan_digest,started_at
                 ON apl_authorized_runs BEGIN
                     SELECT RAISE(ABORT,'authorized execution binding is immutable'); END;
+                CREATE TRIGGER IF NOT EXISTS apl_authorized_run_recovery_limits_immutable
+                BEFORE UPDATE OF recovery_limits_json,recovery_limits_digest
+                ON apl_authorized_runs BEGIN
+                    SELECT RAISE(ABORT,'authorized execution recovery limits are immutable'); END;
                 CREATE TRIGGER IF NOT EXISTS apl_authorized_task_binding_immutable
                 BEFORE UPDATE OF operation_id ON apl_authorized_run_tasks BEGIN
                     SELECT RAISE(ABORT,'authorized task operation is immutable'); END;
@@ -576,6 +586,51 @@ class SQLiteAuthorizedExecutionStore:
                 WHEN OLD.status='completed' BEGIN
                     SELECT RAISE(ABORT,'verified task outcome is immutable'); END;
             """)
+
+    @staticmethod
+    def _scope_paths(scopes) -> tuple[str, ...]:
+        """Return filesystem scopes, excluding capability and task markers."""
+        result = set()
+        for value in scopes:
+            if not isinstance(value, str):
+                continue
+            normalized = value.replace("\\", "/").casefold().strip("/")
+            if not normalized or normalized.startswith(("network:", "task:", "capability:")):
+                continue
+            result.add(normalized)
+        return tuple(sorted(result))
+
+    @staticmethod
+    def _scopes_overlap(left, right) -> bool:
+        for first in left:
+            for second in right:
+                if (first == second or first.startswith(second.rstrip("/") + "/")
+                        or second.startswith(first.rstrip("/") + "/")):
+                    return True
+        return False
+
+    @classmethod
+    def _assert_no_active_scope_conflict(cls, db, *, workspace_id: str,
+                                         workspace_identity_digest: str,
+                                         scopes, exclude_run_id: str = "") -> None:
+        paths = cls._scope_paths(scopes)
+        if not paths:
+            return
+        candidates = db.execute(
+            "SELECT run_id,binding_json FROM apl_authorized_runs "
+            "WHERE status IN ('ready','running') AND run_id<>?",
+            (exclude_run_id,)).fetchall()
+        for run_id, binding_json in candidates:
+            try:
+                prior = json.loads(binding_json)
+                if (prior.get("workspace_id") != workspace_id
+                        or prior.get("workspace_identity_digest") != workspace_identity_digest):
+                    continue
+                prior_paths = cls._scope_paths(prior.get("authorized_scope", ()))
+            except (AttributeError, TypeError, json.JSONDecodeError) as exc:
+                raise AuthorizedExecutionError("active_execution_binding_invalid") from exc
+            if cls._scopes_overlap(paths, prior_paths):
+                raise AuthorizedExecutionError(f"workspace_scope_conflict:{run_id}")
             columns = {row[1] for row in db.execute("PRAGMA table_info(apl_authorized_runs)")}
             if "recovery_limits_json" not in columns:
                 default_limits = _canonical(asdict(RecoveryLimits()))
@@ -700,6 +755,65 @@ class SQLiteAuthorizedExecutionStore:
                              (contract_id,)).fetchone()
         return self.load(row[0]) if row else None
 
+    def create_successor_run(self, predecessor_run_id: str,
+                             grant: VerifiedExecutionGrant) -> str:
+        """Atomically clone only integrity-verified completed checkpoints."""
+        predecessor = self.load(predecessor_run_id)
+        if predecessor["status"] not in {"blocked", "ready"} or (
+                predecessor["status"] == "blocked"
+                and predecessor.get("reason") != "local_execution_contract_expired"):
+            raise AuthorizedExecutionError("local_contract_successor_run_not_expiry_blocked")
+        if any(task["status"] in {"failed", "unknown", "reserved", "running"}
+               for task in predecessor["tasks"]):
+            raise AuthorizedExecutionError("local_contract_successor_task_state_unsafe")
+        binding_json = _canonical(asdict(grant))
+        binding_digest = _sha(binding_json)
+        now = _utc_now()
+        run_id = "apl-run-" + uuid4().hex
+        with sqlite3.connect(self.database_path, timeout=10, isolation_level=None) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                existing = db.execute("SELECT run_id FROM apl_authorized_runs WHERE grant_id=?",
+                                      (grant.grant_id,)).fetchone()
+                if existing:
+                    db.commit()
+                    return existing[0]
+                current = db.execute("SELECT status,reason FROM apl_authorized_runs WHERE run_id=?",
+                                     (predecessor_run_id,)).fetchone()
+                if (not current or current[0] not in {"blocked", "ready"}
+                        or (current[0] == "blocked" and current[1] != "local_execution_contract_expired")):
+                    raise AuthorizedExecutionError("local_contract_successor_run_changed")
+                self._assert_no_active_scope_conflict(
+                    db, workspace_id=grant.workspace_id,
+                    workspace_identity_digest=grant.workspace_identity_digest,
+                    scopes=grant.authorized_scope)
+                db.execute("INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,plan_json,plan_digest,recovery_limits_json,recovery_limits_digest,status,started_at) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,'ready',?)",
+                           (run_id, predecessor["cycle_id"], grant.grant_id, binding_json,
+                            binding_digest, predecessor["plan_json"], predecessor["plan_digest"],
+                            predecessor["recovery_limits_json"], predecessor["recovery_limits_digest"], now))
+                for task in predecessor["tasks"]:
+                    operation = _operation_id(run_id, task["job_id"], predecessor["plan_digest"])
+                    done = task["status"] == "completed"
+                    db.execute("INSERT INTO apl_authorized_run_tasks(run_id,job_id,status,operation_id,attempts,outcome_json,evidence_digest,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                               (run_id, task["job_id"], "completed" if done else "ready",
+                                operation, task["attempts"] if done else 0,
+                                task["outcome_json"] if done else None,
+                                task["evidence_digest"] if done else None, now))
+                self._event(db, run_id, None, "run.successor_created", {
+                    "predecessor_run_id": predecessor_run_id,
+                    "predecessor_contract_id": predecessor["grant_id"],
+                    "successor_contract_id": grant.grant_id,
+                    "completed_tasks_copied": sum(t["status"] == "completed" for t in predecessor["tasks"]),
+                }, now)
+                db.commit()
+                return run_id
+            except Exception:
+                db.rollback()
+                raise
+
     def revoke_local_contract(self, contract_id: str, *, reason: str = "operator_cancelled") -> bool:
         now = _utc_now()
         with sqlite3.connect(self.database_path, timeout=10, isolation_level=None) as db:
@@ -753,6 +867,10 @@ class SQLiteAuthorizedExecutionStore:
                         raise AuthorizedExecutionError("grant_already_bound_to_different_execution")
                     db.commit()
                     return prior[0]
+                self._assert_no_active_scope_conflict(
+                    db, workspace_id=grant.workspace_id,
+                    workspace_identity_digest=grant.workspace_identity_digest,
+                    scopes=grant.authorized_scope)
                 db.execute("INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,plan_json,plan_digest,recovery_limits_json,recovery_limits_digest,status,started_at) VALUES(?,?,?,?,?,?,?,?,?,'ready',?)",
                            (run_id, cycle_id, grant.grant_id, binding_json, binding_digest, plan_json,
                             plan_digest, recovery_limits_json, recovery_limits_digest, now))
@@ -827,6 +945,16 @@ class SQLiteAuthorizedExecutionStore:
                     raise AuthorizedExecutionError("verified_task_evidence_integrity_failure")
         return result
 
+    def owner_is_active(self, run_id: str) -> bool:
+        """Read the persisted owner identity without changing APL state."""
+        with sqlite3.connect(Path(self.database_path).resolve().as_uri() + "?mode=ro",
+                             uri=True, timeout=10) as db:
+            row = db.execute(
+                "SELECT owner_pid,owner_marker FROM apl_authorized_runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+        return bool(row and row[0] is not None and _process_matches(row[0], row[1]))
+
     def claim_run(self, run_id: str, *, now: str) -> None:
         marker = _current_process_marker()
         with sqlite3.connect(self.database_path, timeout=10, isolation_level=None) as db:
@@ -839,6 +967,17 @@ class SQLiteAuthorizedExecutionStore:
                     raise KeyError(run_id)
                 if row["status"] not in {"ready", "running"}:
                     raise AuthorizedExecutionError(f"execution_{row['status']}")
+                binding_row = db.execute(
+                    "SELECT binding_json FROM apl_authorized_runs WHERE run_id=?", (run_id,)
+                ).fetchone()
+                try:
+                    binding = json.loads(binding_row[0])
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise AuthorizedExecutionError("persisted_execution_binding_invalid") from exc
+                self._assert_no_active_scope_conflict(
+                    db, workspace_id=binding["workspace_id"],
+                    workspace_identity_digest=binding["workspace_identity_digest"],
+                    scopes=binding["authorized_scope"], exclude_run_id=run_id)
                 if row["owner_pid"] is not None and _process_matches(row["owner_pid"], row["owner_marker"]):
                     raise AuthorizedExecutionError("execution_already_owned_by_live_process")
                 if row["owner_pid"] is not None:
@@ -853,6 +992,47 @@ class SQLiteAuthorizedExecutionStore:
             except Exception:
                 if db.in_transaction:
                     db.rollback()
+                raise
+
+    def resume_paused_run(self, run_id: str, *, now: str) -> None:
+        """Reopen only an explicit task-boundary pause with no uncertain task effects."""
+        with sqlite3.connect(self.database_path, timeout=10, isolation_level=None) as db:
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                run = db.execute(
+                    "SELECT status,reason,owner_pid,owner_marker FROM apl_authorized_runs WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if run is None:
+                    raise KeyError(run_id)
+                if run[:2] != ("blocked", "paused_at_task_boundary"):
+                    raise AuthorizedExecutionError("run_not_paused_at_task_boundary")
+                if run[2] is not None:
+                    raise AuthorizedExecutionError("paused_run_has_owner")
+                active = db.execute(
+                    "SELECT 1 FROM apl_authorized_run_tasks WHERE run_id=? "
+                    "AND status IN ('reserved','running','unknown') LIMIT 1", (run_id,)
+                ).fetchone()
+                if active:
+                    raise AuthorizedExecutionError("paused_run_has_uncertain_task_effect")
+                cancel = db.execute(
+                    "SELECT 1 FROM apl_authorized_run_events WHERE run_id=? "
+                    "AND event_type IN ('run.cancel_requested','run.revocation_cancel_requested') LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                if cancel:
+                    raise AuthorizedExecutionError("paused_run_cancel_requested")
+                db.execute(
+                    "UPDATE apl_authorized_runs SET status='ready',reason='',finished_at=NULL "
+                    "WHERE run_id=? AND status='blocked' AND reason='paused_at_task_boundary'",
+                    (run_id,),
+                )
+                self._event(db, run_id, None, "run.resumed",
+                            {"resumed_at": now, "reason": "paused_at_task_boundary"}, now)
+                db.commit()
+            except Exception:
+                db.rollback()
                 raise
 
     def release_run(self, run_id: str) -> None:
@@ -922,6 +1102,60 @@ class SQLiteAuthorizedExecutionStore:
 
     def status(self, run_id: str) -> dict:
         return self.load(run_id)
+
+    def authorize_focused_gate_recovery(self, run_id: str, job_id: str,
+                                        proof: dict, *, now: str) -> None:
+        """Atomically reopen one blocked task after externally reconciled gate proof."""
+        if (type(proof) is not dict or proof.get("effect_state") != "reconciled_safe"
+                or proof.get("publication") != "none" or not proof.get("missing")):
+            raise AuthorizedExecutionError("ifr_focused_gate_proof_invalid")
+        with sqlite3.connect(self.database_path, timeout=10, isolation_level=None) as db:
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                row = db.execute(
+                    "SELECT r.status,r.reason,r.binding_json,t.status,t.attempts,t.outcome_json "
+                    "FROM apl_authorized_runs r JOIN apl_authorized_run_tasks t ON t.run_id=r.run_id "
+                    "WHERE r.run_id=? AND t.job_id=?", (run_id, job_id)).fetchone()
+                if (not row or row[0] != "blocked" or row[1] != "ifr_intervention_required"
+                        or row[3] != "failed" or self.cancel_requested(run_id)):
+                    raise AuthorizedExecutionError("ifr_focused_gate_run_not_recoverable")
+                binding = json.loads(row[2])
+                try:
+                    expires_at = datetime.fromisoformat(binding["expires_at"].replace("Z", "+00:00"))
+                    instant = datetime.fromisoformat(now.replace("Z", "+00:00"))
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise AuthorizedExecutionError("ifr_focused_gate_grant_expiry_invalid") from exc
+                if expires_at.tzinfo is None or instant.tzinfo is None or expires_at <= instant:
+                    raise AuthorizedExecutionError("ifr_focused_gate_grant_expired")
+                task_limits = {item[0]: item[1] for item in binding.get("task_limits_by_job", ())}
+                maximum = min(binding.get("limits", {}).get("max_attempts_per_job", 0),
+                              task_limits.get(job_id, {}).get("max_attempts", 0))
+                if row[4] >= maximum or not row[5]:
+                    raise AuthorizedExecutionError("ifr_focused_gate_attempt_limit")
+                outcome = json.loads(row[5])
+                if not any(item.get("kind") == "git_review"
+                           and item.get("operation_id") == proof.get("review_operation_id")
+                           for item in outcome.get("evidence", ())):
+                    raise AuthorizedExecutionError("ifr_focused_gate_outcome_changed")
+                changed = db.execute(
+                    "UPDATE apl_authorized_run_tasks SET status='retryable',strategy_id='default',updated_at=? "
+                    "WHERE run_id=? AND job_id=? AND status='failed'", (now, run_id, job_id)).rowcount
+                if changed != 1:
+                    raise AuthorizedExecutionError("ifr_focused_gate_task_transition_conflict")
+                db.execute("UPDATE apl_authorized_runs SET status='ready',reason='',finished_at=NULL "
+                           "WHERE run_id=? AND status='blocked'", (run_id,))
+                self._event(db, run_id, job_id, "ifr.effects_reconciled", {
+                    "effect_state": "reconciled_safe", "publication": "none",
+                    "fingerprint": proof["fingerprint"], "evidence_digest": _sha(_canonical(proof))}, now)
+                self._event(db, run_id, job_id, "ifr.focused_correction_authorized", {
+                    "missing": proof["missing"], "review_operation_id": proof["review_operation_id"],
+                    "attempt_limit": maximum, "attempts_used": row[4],
+                    "strategy_id": "default", "whole_task_replay": False}, now)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
 
     @classmethod
     def _mark_dead_owner_unknown(cls, db, run_id: str, now: str) -> None:
@@ -1392,21 +1626,26 @@ class LocalExecutionContractResolver:
             raise AuthorizedExecutionError("local_execution_contract_context_unavailable") from exc
         identity = "sha256:" + hashlib.sha256(
             f"{os.path.normcase(str(path))}\0{info.st_dev}:{info.st_ino}".encode("utf-8")).hexdigest()
-        if (snapshot.state not in {APLState.READY, APLState.PAUSED}
-                or _local_plan_digest(snapshot) != grant.accepted_plan_digest
-                or snapshot.plan_revision_id != grant.plan_revision_id
-                or snapshot.authorized_scope != grant.authorized_scope
-                or contract.objective_digest != _sha(snapshot.objective)
-                or tuple((job.job_id, job.depends_on, job.required_scope)
-                         for job in snapshot.jobs) != grant.task_graph
-                or str(path) != grant.workspace_path or identity != grant.workspace_identity_digest
-                or workspace.workspace_id != grant.workspace_id
-                or self.executor_id != grant.executor_id
-                or self.executor_version != grant.executor_version
-                or (self.acceptance_policy_resolver is not None
-                    and self.acceptance_policy_resolver.resolve(cycle_id)
-                    != grant.acceptance_policy_digest)):
-            raise AuthorizedExecutionError("local_execution_contract_binding_changed")
+        checks = {
+            "cycle_state": snapshot.state in {APLState.READY, APLState.PAUSED},
+            "plan_digest": _local_plan_digest(snapshot) == grant.accepted_plan_digest,
+            "plan_revision": snapshot.plan_revision_id == grant.plan_revision_id,
+            "scope": snapshot.authorized_scope == grant.authorized_scope,
+            "objective": contract.objective_digest == _sha(snapshot.objective),
+            "task_graph": tuple((job.job_id, job.depends_on, job.required_scope)
+                                 for job in snapshot.jobs) == grant.task_graph,
+            "workspace_path": str(path) == grant.workspace_path,
+            "workspace_identity": identity == grant.workspace_identity_digest,
+            "workspace_id": workspace.workspace_id == grant.workspace_id,
+            "executor": self.executor_id == grant.executor_id,
+            "executor_version": self.executor_version == grant.executor_version,
+            "acceptance_policy": (self.acceptance_policy_resolver is None
+                or self.acceptance_policy_resolver.resolve(cycle_id)
+                == grant.acceptance_policy_digest),
+        }
+        if not all(checks.values()):
+            mismatched = ",".join(key for key, valid in checks.items() if not valid)
+            raise AuthorizedExecutionError("local_execution_contract_binding_changed:" + mismatched)
         return grant
 
 
@@ -1492,6 +1731,129 @@ class LocalAuthorizedExecutionService:
         return contract, self.controller.start(
             cycle_id, contract.contract_id, on_run_persisted=on_run_persisted)
 
+    def create_successor(self, *, contract_id: str, operation_id: str,
+                         expires_at: str, limits: ExecutionLimits,
+                         task_limits: TaskExecutionLimits,
+                         financial_policy: FinancialBudgetPolicy) -> LocalExecutionContract:
+        """Renew an existing local contract without changing its authorization bindings."""
+        original, state = self.store.load_local_contract(contract_id)
+        old = original.authorization
+        if state != "active":
+            raise AuthorizedExecutionError("local_contract_renewal_not_active")
+        old_expiry = datetime.fromisoformat(old.expires_at.replace("Z", "+00:00"))
+        instant = self.resolver.clock()
+        if isinstance(instant, str):
+            instant = datetime.fromisoformat(instant.replace("Z", "+00:00"))
+        if old_expiry.tzinfo is None or instant.tzinfo is None or old_expiry > instant:
+            raise AuthorizedExecutionError("local_contract_successor_requires_expiry")
+        prior_run = self.store.run_for_contract(contract_id)
+        if prior_run is None:
+            raise AuthorizedExecutionError("local_contract_successor_run_missing")
+        if prior_run["status"] not in {"blocked", "ready"} or (
+                prior_run["status"] == "blocked"
+                and prior_run.get("reason") != "local_execution_contract_expired"):
+            raise AuthorizedExecutionError("local_contract_successor_run_not_expiry_blocked")
+        task_states = {task["status"] for task in prior_run["tasks"]}
+        if task_states.intersection({"failed", "unknown", "reserved", "running"}):
+            raise AuthorizedExecutionError("local_contract_successor_task_state_unsafe")
+        try:
+            snapshot = self.cycles.load(old.proposal_id)
+            workspace = self.workspaces.resolve(old.proposal_id)
+        except Exception as exc:
+            raise AuthorizedExecutionError("local_contract_renewal_context_unavailable") from exc
+        # Verify persisted SHA-256 objective evidence and all immutable bindings.
+        if (original.objective_digest != _sha(snapshot.objective)
+                or snapshot.state is not APLState.READY
+                or _local_plan_digest(snapshot) != old.accepted_plan_digest
+                or snapshot.cycle_id != old.proposal_id
+                or snapshot.plan_revision_id != old.plan_revision_id
+                or snapshot.authorized_scope != old.authorized_scope
+                or tuple((j.job_id, j.depends_on, j.required_scope) for j in snapshot.jobs) != old.task_graph
+                or old.acceptance_policy_digest != (self.resolver.acceptance_policy_resolver.resolve(snapshot.cycle_id)
+                    if self.resolver.acceptance_policy_resolver is not None else old.acceptance_policy_digest)
+                # A configured CLI may receive a compatible version update.
+                # Agent identity remains pinned; the new version is captured in
+                # the immutable successor binding and revalidated by the resolver.
+                or old.executor_id != self.resolver.executor_id):
+            raise AuthorizedExecutionError("local_contract_successor_binding_changed")
+        try:
+            path = workspace.path.resolve(strict=True)
+            info = path.stat()
+            identity = _sha(f"{os.path.normcase(str(path))}\0{info.st_dev}:{info.st_ino}")
+        except Exception as exc:
+            raise AuthorizedExecutionError("local_contract_successor_workspace_invalid") from exc
+        if (str(path) != old.workspace_path or identity != old.workspace_identity_digest
+                or workspace.workspace_id != old.workspace_id):
+            raise AuthorizedExecutionError("local_contract_successor_binding_changed")
+        def no_greater(new, prior):
+            return new <= prior and not (prior > 0 and new == 0)
+        old_tasks = dict(old.task_limits_by_job)
+        if (limits.max_jobs > old.limits.max_jobs
+                or limits.max_attempts_per_job > old.limits.max_attempts_per_job
+                or limits.max_seconds > old.limits.max_seconds
+                or limits.max_iterations > old.limits.max_iterations
+                or limits.max_concurrency > old.limits.max_concurrency
+                or not no_greater(limits.max_estimated_budget, old.limits.max_estimated_budget)
+                or set(old_tasks) != {j.job_id for j in snapshot.jobs}
+                or any(task_limits.max_attempts > item.max_attempts
+                       or task_limits.max_seconds > item.max_seconds
+                       or not no_greater(task_limits.max_estimated_budget, item.max_estimated_budget)
+                       for item in old_tasks.values())):
+            raise AuthorizedExecutionError("local_contract_successor_limits_relaxed")
+        prior_policy = old.budget_policy
+        if (not isinstance(financial_policy, FinancialBudgetPolicy)
+                or financial_policy != prior_policy):
+            raise AuthorizedExecutionError("local_contract_successor_financial_policy_changed")
+        new_expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        if new_expiry.tzinfo is None or new_expiry <= old_expiry:
+            raise AuthorizedExecutionError("local_contract_successor_expiry_invalid")
+        if type(operation_id) is not str or not operation_id.strip():
+            raise AuthorizedExecutionError("local_contract_successor_operation_invalid")
+        # This evidence is generated from the authenticated persisted original and
+        # current independently resolved context; callers cannot assert it.
+        renewal_evidence = (
+            "objective:" + original.objective_digest,
+            "cycle:" + _sha(snapshot.cycle_id),
+            "plan:" + old.accepted_plan_digest,
+            "workspace:" + old.workspace_identity_digest,
+            "scope:" + _sha(_canonical(old.authorized_scope)),
+            "task_graph:" + _sha(_canonical(old.task_graph)),
+            "executor:" + _sha(_canonical((self.resolver.executor_id,
+                                               self.resolver.executor_version))),
+            "acceptance_policy:" + old.acceptance_policy_digest,
+            "financial_policy:" + _sha(_canonical(asdict(prior_policy))),
+        )
+        grant = replace(old, grant_id="apl-contract-" + hashlib.sha256(
+            f"{operation_id}:{contract_id}".encode()).hexdigest()[:32],
+            request_digest=_sha(_canonical({"successor_of": contract_id,
+                "operation_id": operation_id, "expires_at": expires_at,
+                "evidence": renewal_evidence})), expires_at=expires_at,
+            executor_id=self.resolver.executor_id,
+            executor_version=self.resolver.executor_version,
+            limits=limits, budget_policy=financial_policy,
+            task_limits_by_job=tuple((job, task_limits) for job in sorted(old_tasks)))
+        successor = LocalExecutionContract(grant.grant_id, operation_id,
+            "explicit_operator_cli", original.objective_digest, grant,
+            contract_id, renewal_evidence)
+        self.store.persist_local_contract(successor)
+        return successor
+
+    def continue_expired(self, *, contract_id: str, operation_id: str,
+                         expires_at: str, limits: ExecutionLimits,
+                         task_limits: TaskExecutionLimits,
+                         financial_policy: FinancialBudgetPolicy) -> dict:
+        """Create/resume one successor run after expiry, preserving verified outcomes."""
+        successor = self.create_successor(
+            contract_id=contract_id, operation_id=operation_id, expires_at=expires_at,
+            limits=limits, task_limits=task_limits, financial_policy=financial_policy)
+        predecessor = self.store.run_for_contract(contract_id)
+        if predecessor is None:
+            raise AuthorizedExecutionError("local_contract_successor_run_missing")
+        grant = self.resolver.resolve_and_validate(successor.contract_id,
+                                                    successor.authorization.proposal_id)
+        run_id = self.store.create_successor_run(predecessor["run_id"], grant)
+        return self.controller.run(run_id)
+
     def status(self, run_id: str) -> dict:
         return self.controller.status(run_id)
 
@@ -1558,10 +1920,30 @@ class AuthorizedExecutionController:
 
     def resume(self, run_id: str) -> dict:
         run = self.runs.load(run_id)
+        if run["status"] == "blocked" and run.get("reason") == "paused_at_task_boundary":
+            self.runs.resume_paused_run(run_id, now=self.clock())
+            run = self.runs.load(run_id)
+        if run["status"] == "blocked" and run.get("reason") == "ifr_intervention_required":
+            snapshot = self.cycles.load(run["cycle_id"])
+            jobs = {job.job_id: job for job in snapshot.jobs}
+            for task in run["tasks"]:
+                if task["status"] != "failed" or not task.get("outcome_json"):
+                    continue
+                raw = json.loads(task["outcome_json"])
+                outcome = ExecutionOutcome(raw["status"], raw["summary"],
+                    tuple(raw["evidence"]), raw["cost"], raw["progress_key"], raw.get("handoff"))
+                reconcile = getattr(self.evidence, "reconcile_focused_gate_failure", None)
+                proof = reconcile(run["cycle_id"], jobs[task["job_id"]], outcome) if callable(reconcile) else None
+                if proof:
+                    self.runs.authorize_focused_gate_recovery(
+                        run_id, task["job_id"], proof, now=self.clock())
+                    break
         if run["status"] not in {"ready", "running"}:
-            if run["status"] == "completed":
-                return run
-            raise AuthorizedExecutionError(f"execution_{run['status']}")
+            refreshed = self.runs.load(run_id)
+            if refreshed["status"] == "completed":
+                return refreshed
+            if refreshed["status"] not in {"ready", "running"}:
+                raise AuthorizedExecutionError(f"execution_{refreshed['status']}")
         return self.run(run_id)
 
     def cancel(self, run_id: str) -> None:
@@ -1605,7 +1987,10 @@ class AuthorizedExecutionController:
             snapshot = self.cycles.load(cycle_id)
             self._validate_binding(snapshot, binding, persisted=state)
         except Exception as exc:
-            self.runs.finish(run_id, status="blocked", reason="grant_validation_failed", now=self.clock())
+            reason = ("local_execution_contract_expired"
+                      if "local_execution_contract_expired" in str(exc)
+                      else "grant_validation_failed")
+            self.runs.finish(run_id, status="blocked", reason=reason, now=self.clock())
             raise AuthorizedExecutionError("grant_validation_failed; dispatch_suspended") from exc
         started = time.monotonic()
         initial_consumed_seconds = state["consumed_seconds"]
@@ -1645,6 +2030,18 @@ class AuthorizedExecutionController:
                 self.runs.finish(run_id, status="blocked", reason="no_eligible_job_or_dependency_cycle", now=self.clock())
                 raise AuthorizedExecutionError("no_eligible_job_or_dependency_cycle")
             current_task = next(task for task in state["tasks"] if task["job_id"] == ready.job_id)
+            recovery_event = next((event for event in reversed(state["events"])
+                if event.get("job_id") == ready.job_id
+                and event.get("event_type") == "ifr.focused_correction_authorized"), None)
+            dispatch_job = ready
+            if recovery_event:
+                recovery = json.loads(recovery_event["payload_json"])
+                missing = recovery.get("missing", [])
+                dispatch_job = replace(ready, instruction=(ready.instruction +
+                    "\n\nFOCUSED IFR CORRECTION: Preserve all existing changes and implement only "
+                    "the unmet deterministic acceptance artifact criteria below. Do not repeat "
+                    "completed work or broaden scope. The prior executor effects were reconciled "
+                    "and remain in this workspace.\n" + json.dumps(missing, sort_keys=True)))
             if current_task["status"] == "ready" and state["jobs_started"] >= binding.limits.max_jobs:
                 self.runs.finish(run_id, status="blocked", reason="execution_job_or_attempt_limit", now=self.clock())
                 raise AuthorizedExecutionError("execution_job_or_attempt_limit")
@@ -1684,8 +2081,7 @@ class AuthorizedExecutionController:
                                 run_id, ready.job_id, reservation["operation_id"], identity,
                                 attempt_id=reservation["attempt_id"], now=self.clock()))
                     else:
-                        outcome = execute_authorized(
-                            cycle_id, ready, binding, reservation["operation_id"],
+                        execution_kwargs = dict(
                             attempt_id=reservation["attempt_id"],
                             strategy_id=reservation["strategy_id"],
                             remaining_seconds=reservation["reserved_seconds"],
@@ -1699,6 +2095,11 @@ class AuthorizedExecutionController:
                                 run_id, ready.job_id, reservation["operation_id"], identity,
                                 attempt_id=reservation["attempt_id"], now=self.clock()),
                         )
+                        if getattr(self.executor, "supports_attempt_number", False):
+                            execution_kwargs["attempt_number"] = reservation["attempt"]
+                        outcome = execute_authorized(
+                            cycle_id, dispatch_job, binding, reservation["operation_id"],
+                            **execution_kwargs)
                 else:
                     if reservation["strategy_id"] != "default":
                         recovery_executor = getattr(self.executor, "execute_recovery", None)
@@ -1823,12 +2224,28 @@ class AuthorizedExecutionController:
                                      quality_result=quality,
                                      budget_currency=binding.budget_policy.currency)
             if not valid:
-                if outcome.status == "unknown":
+                pre_dispatch_block = (outcome.status == "failed"
+                    and "no executor dispatched" in outcome.summary.casefold()
+                    and any(isinstance(item, dict) and item.get("kind") == "git_review"
+                            and item.get("state") == "BLOCKED"
+                            for item in outcome.evidence))
+                if pre_dispatch_block:
+                    kind, effect = (FailureKind.SECURITY_OR_AUTHORIZATION_BLOCK,
+                                    EffectState.NO_EFFECT_PROVEN)
+                    code, recoverability = "review_preflight_blocked", Recoverability.NOT_RECOVERABLE
+                elif outcome.status == "unknown":
                     kind, effect = FailureKind.OPERATIONAL_UNKNOWN, EffectState.UNKNOWN
                     code, recoverability = "executor_reported_unknown", Recoverability.NOT_RECOVERABLE
                 elif quality is QualityResult.INCONCLUSIVE:
                     kind, effect = FailureKind.EVALUATION_INCONCLUSIVE, EffectState.EFFECTS_POSSIBLE
                     code, recoverability = "evidence_evaluation_inconclusive", Recoverability.NOT_RECOVERABLE
+                    timeout = next((item.get("failure_diagnostic", {}).get("details", {})
+                                    for item in outcome.evidence if isinstance(item, dict)
+                                    and item.get("failure_diagnostic", {}).get("kind") == "check_timeout"), None)
+                    if timeout:
+                        timeout_kind = timeout.get("timeout_kind")
+                        code = ("acceptance_gate_no_progress_timeout" if timeout_kind == "no_progress_timeout"
+                                else "acceptance_gate_process_timeout")
                 elif quality is QualityResult.FAIL:
                     kind, effect = FailureKind.QUALITY_FAILURE, EffectState.EFFECTS_POSSIBLE
                     code, recoverability = "acceptance_criteria_failed", Recoverability.NOT_RECOVERABLE
@@ -2089,13 +2506,17 @@ def _local_contract_payload(contract: LocalExecutionContract) -> dict:
         "operation_id": contract.operation_id,
         "initiated_by": contract.initiated_by,
         "objective_digest": contract.objective_digest,
+        "successor_of": contract.successor_of,
+        "renewal_evidence": list(contract.renewal_evidence),
         "authorization": asdict(contract.authorization),
     }
 
 
 def _local_contract_from_payload(value: dict) -> LocalExecutionContract:
-    expected = {"contract_id", "operation_id", "initiated_by", "objective_digest", "authorization"}
-    if type(value) is not dict or set(value) != expected or type(value["authorization"]) is not dict:
+    expected = {"contract_id", "operation_id", "initiated_by", "objective_digest", "authorization",
+                "successor_of", "renewal_evidence"}
+    legacy = expected - {"successor_of", "renewal_evidence"}
+    if type(value) is not dict or set(value) not in (expected, legacy) or type(value["authorization"]) is not dict:
         raise AuthorizedExecutionError("local_execution_contract_schema_invalid")
     raw = value["authorization"]
     try:
@@ -2124,7 +2545,9 @@ def _local_contract_from_payload(value: dict) -> LocalExecutionContract:
             acceptance_policy_digest=raw.get("acceptance_policy_digest", ""),
         )
         return LocalExecutionContract(value["contract_id"], value["operation_id"],
-                                      value["initiated_by"], value["objective_digest"], authorization)
+                                      value["initiated_by"], value["objective_digest"], authorization,
+                                      value.get("successor_of", ""),
+                                      tuple(value.get("renewal_evidence", ())))
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         raise AuthorizedExecutionError("local_execution_contract_schema_invalid") from exc
 

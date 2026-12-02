@@ -6,8 +6,13 @@ import argparse
 import base64
 import hashlib
 import json
+import os
+import queue
+import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path, PurePosixPath
 
 
@@ -32,7 +37,8 @@ def _encoded_list(value: str, name: str):
 def _validate_check(check: object) -> dict:
     fields = {"id", "label", "executable", "sha256", "arguments", "version",
               "package_directory", "script_name", "script_sha256"}
-    if not isinstance(check, dict) or set(check) != fields:
+    optional = {"timeout_seconds", "idle_timeout_seconds", "criterion_ids"}
+    if not isinstance(check, dict) or not fields <= set(check) or set(check) - fields - optional:
         raise ValueError("project_check_schema_invalid")
     executable = check["executable"]
     path = Path(executable) if isinstance(executable, str) else Path()
@@ -68,7 +74,18 @@ def _validate_check(check: object) -> dict:
                 or "--ignore-scripts" not in arguments
                 or arguments[-2:] != ["run", script_name]):
             raise ValueError("project_check_script_binding_invalid")
-    return {**check, "path": path}
+    criterion_ids = check.get("criterion_ids", [])
+    if (not isinstance(criterion_ids, list)
+            or any(type(item) is not str or not item for item in criterion_ids)
+            or len(criterion_ids) != len(set(criterion_ids))):
+        raise ValueError("project_check_criterion_ids_invalid")
+    timeout = check.get("timeout_seconds", 600)
+    idle_timeout = check.get("idle_timeout_seconds", 180)
+    if (type(timeout) is not int or not 1 <= timeout <= 1800
+            or type(idle_timeout) is not int or not 1 <= idle_timeout <= timeout):
+        raise ValueError("project_check_timeout_invalid")
+    return {**check, "criterion_ids": criterion_ids, "timeout_seconds": timeout,
+            "idle_timeout_seconds": idle_timeout, "path": path}
 
 
 def _verify_npm_script_binding(root: Path, check: dict) -> bool:
@@ -123,15 +140,183 @@ def _check_artifact(root: Path, artifact: object) -> tuple[str, str]:
             passed = True
         except (UnicodeError, json.JSONDecodeError):
             passed = False
-    elif kind == "contains" and type(expected) is str and expected:
+    elif kind in {"contains", "contains_casefolded"} and type(expected) is str and expected:
         try:
-            passed = expected in data.decode("utf-8")
+            actual = data.decode("utf-8")
+            passed = (expected.casefold() in actual.casefold()
+                      if kind == "contains_casefolded" else expected in actual)
         except UnicodeError:
             passed = False
     else:
         raise ValueError("artifact_check_kind_invalid")
     summary = f"artifact {kind} {'passed' if passed else 'failed'}: {raw_path}"
     return ("pass" if passed else "fail"), summary
+
+
+def _failure_diagnostic(kind: str, *, check_id: str = "", effects=(), details=None) -> None:
+    """Emit bounded, content-free failure facts for the outer APL verifier."""
+    value = {"schema_version": 1, "kind": kind,
+             "check_id": check_id,
+             "effects": list(effects)}
+    if details is not None:
+        value["details"] = details
+    sys.stderr.write("AGENTFLOW_GATE_DIAGNOSTIC:" + json.dumps(
+        value, sort_keys=True, separators=(",", ":")) + "\n")
+    sys.stderr.flush()
+
+
+def _cpu_progress(pid: int) -> tuple[int, int] | None:
+    if os.name == "posix":
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+            return int(fields[11]), int(fields[12])
+        except (OSError, IndexError, ValueError):
+            return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            class FILETIME(ctypes.Structure):
+                _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+            api = ctypes.WinDLL("kernel32", use_last_error=True)
+            api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            api.OpenProcess.restype = wintypes.HANDLE
+            api.GetProcessTimes.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(FILETIME)] * 4)]
+            api.GetProcessTimes.restype = wintypes.BOOL
+            api.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = api.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                values = [FILETIME() for _ in range(4)]
+                if not api.GetProcessTimes(handle, *(ctypes.byref(value) for value in values)):
+                    return None
+                return tuple((item.high << 32) | item.low for item in values[1:3])
+            finally:
+                api.CloseHandle(handle)
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _stop_check_process(process: subprocess.Popen, *, process_group: bool) -> bool:
+    if os.name == "posix" and process_group:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                return False
+        except ProcessLookupError:
+            pass
+        try:
+            os.killpg(process.pid, 0)
+            return False
+        except ProcessLookupError:
+            return process.poll() is not None
+        except PermissionError:
+            return False
+    if os.name == "nt" and process.poll() is None:
+        import shutil
+        taskkill = shutil.which("taskkill")
+        if taskkill:
+            try:
+                subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10, check=False)
+                process.wait(timeout=2)
+                return process.poll() is not None
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            process.kill()
+            process.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return False
+    return process.poll() is not None
+
+
+def _run_check(check: dict, cwd: Path) -> tuple[int | None, dict | None]:
+    """Observe output/CPU progress; distinguish a hard limit from an idle timeout."""
+    process_group = os.name == "posix"
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    started = time.monotonic()
+    try:
+        process = subprocess.Popen(
+            [str(check["path"]), *check["arguments"]], cwd=cwd,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            shell=False, start_new_session=process_group, creationflags=flags,
+            bufsize=0)
+    except OSError:
+        raise
+    chunks: queue.Queue[bytes | None] = queue.Queue()
+
+    def drain():
+        try:
+            assert process.stdout is not None
+            while chunk := process.stdout.read(65536):
+                chunks.put(chunk)
+        finally:
+            chunks.put(None)
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    last_progress = started
+    cpu = _cpu_progress(process.pid)
+    progress_bytes = 0
+    timed_out = ""
+    while process.poll() is None:
+        now = time.monotonic()
+        if now - started >= check["timeout_seconds"]:
+            timed_out = "process_timeout"
+            break
+        current_cpu = _cpu_progress(process.pid)
+        if cpu is not None and current_cpu is not None and current_cpu != cpu:
+            cpu = current_cpu
+            last_progress = now
+        if now - last_progress >= check["idle_timeout_seconds"]:
+            timed_out = "no_progress_timeout"
+            break
+        try:
+            chunk = chunks.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if chunk is None:
+            continue
+        progress_bytes += len(chunk)
+        last_progress = time.monotonic()
+        target = getattr(sys.stderr, "buffer", None)
+        if target is not None:
+            target.write(chunk)
+            target.flush()
+        else:
+            sys.stderr.write(chunk.decode("utf-8", errors="replace"))
+            sys.stderr.flush()
+    if timed_out:
+        try:
+            from .runtime import process_identity
+            identity = process_identity(process.pid, process_group=process.pid if process_group else None)
+        except (OSError, RuntimeError, ValueError):
+            identity = ""
+        stopped = _stop_check_process(process, process_group=process_group)
+        return process.returncode, {
+            "kind": "check_timeout", "timeout_kind": timed_out,
+            "timeout_seconds": check["timeout_seconds"],
+            "idle_timeout_seconds": check["idle_timeout_seconds"],
+            "progress_bytes": progress_bytes,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "process_identity": identity, "process_stopped": stopped,
+            "effect_status": "unknown",
+        }
+    process.wait()
+    reader.join(timeout=1)
+    return process.returncode, None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -165,8 +350,12 @@ def main(argv: list[str] | None = None) -> int:
         if (len(artifact_ids) != len(artifacts) or len(set(artifact_ids)) != len(artifact_ids)
                 or not set(artifact_ids) <= set(criteria)):
             raise ValueError("artifact_check_criteria_invalid")
-        if set(artifact_ids) != set(criteria):
-            raise ValueError("objective_artifact_check_required_for_every_criterion")
+        evidence_criteria = {criterion for check in checks
+                             for criterion in check.get("criterion_ids", [])}
+        if not set(evidence_criteria) <= set(criteria):
+            raise ValueError("project_check_unknown_criterion")
+        if not checks and not artifacts:
+            raise ValueError("objective_evidence_required")
     except (ValueError, TypeError) as exc:
         print(f"objective_gate_invalid:{exc}", file=sys.stderr)
         return 64
@@ -185,18 +374,20 @@ def main(argv: list[str] | None = None) -> int:
             if root != cwd and root not in cwd.parents:
                 return 65
         try:
-            result = subprocess.run(
-                [str(check["path"]), *check["arguments"]], cwd=cwd,
-                stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
-                timeout=540, check=False, shell=False)
-        except subprocess.TimeoutExpired:
-            return 70
+            returncode, timeout = _run_check(check, cwd)
         except OSError:
             return 69
-        check_results.append((check["id"], result.returncode))
-        if result.returncode != 0:
-            return result.returncode or 1
+        if timeout:
+            _failure_diagnostic("check_timeout", check_id=check["id"], details=timeout)
+            return 70 if timeout["timeout_kind"] == "process_timeout" else 71
+        check_results.append((check["id"], returncode))
+        if returncode != 0:
+            _failure_diagnostic("check_failed", check_id=check["id"])
+            return returncode or 1
 
+    if not check_results and not artifacts:
+        _failure_diagnostic("objective_evidence_required")
+        return 64
     artifact_results = []
     for artifact in artifacts:
         try:
@@ -204,16 +395,36 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, RuntimeError, ValueError):
             return 65
         artifact_results.append((artifact["criterion_id"], status, summary))
-        if status != "pass":
-            return 1
+    failed_artifacts = [
+        {"criterion_id": criterion_id, "path": artifact["path"],
+         "effect_status": ("missing" if summary.startswith("artifact file missing:")
+                           or " failed:" in summary else "inconclusive")}
+        for artifact, (criterion_id, status, summary) in zip(artifacts, artifact_results)
+        if status != "pass"
+    ]
+    if failed_artifacts:
+        _failure_diagnostic("artifact_check_failed", effects=failed_artifacts)
+        return 1
 
     check_summary = ("general project checks passed: " + ", ".join(item["id"] for item in checks)
                      if checks else "no configured general project checks")
     artifact_summaries = {criterion_id: summary for criterion_id, _status, summary in artifact_results}
     evidence = []
     for criterion in criteria:
-        objective_summary = artifact_summaries[criterion]
-        summary = f"{check_summary}; objective criterion evidence: {objective_summary}"[:512]
+        objective_summary = artifact_summaries.get(criterion)
+        related_checks = [check["id"] for check in checks
+                          if criterion in check.get("criterion_ids", [])]
+        if objective_summary is None and not related_checks:
+            _failure_diagnostic("objective_criterion_evidence_missing",
+                                effects=[{"criterion_id": criterion, "effect_status": "missing"}])
+            return 1
+        sources = []
+        if objective_summary:
+            sources.append(f"artifact: {objective_summary}")
+        if related_checks:
+            sources.append("functional checks passed: " + ", ".join(related_checks))
+        criterion_source = "objective criterion evidence (" + "; ".join(sources) + ")"
+        summary = criterion_source[:512]
         evidence.append({"criterion_id": criterion, "status": "declared", "summary": summary})
     report = {
         "schema_version": 1,

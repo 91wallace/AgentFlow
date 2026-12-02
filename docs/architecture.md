@@ -1,5 +1,107 @@
 # Arquitetura do AgentFlow
 
+O estado arquitetural normativo foi consolidado no
+[plano mestre](implementation-plan.md), no [registro de requisitos](requirements/index.md)
+e nos [ADRs](decisions/). Esta arquitetura mantém especificações detalhadas e
+decisões de fases históricas; não use estados históricos como status atual.
+
+## Code Context Graph (CCG) incorporado
+
+`agentflow.ccg_core` é um subsistema Python independente e opcional, originado
+do Code Context Graph Apache-2.0. Seu core não importa AgentFlow nem adaptadores
+de agente. Possui contratos públicos versão 1.0, schema, migrações próprias e
+banco SQLite em `.agentflow/codegraph/graph.db`, separado do journal operacional.
+O pacote mantém distribuição separável.
+
+`agentflow.ccg_integration.CodeGraphService` é a fronteira de adaptação para o
+runtime, contexto compartilhado, eventos, CLI e MCP existente. O core não
+implementa transporte AgentFlow. `AutonomousRuntime` atualiza o índice por
+hash/incrementalmente antes de selecionar contexto limitado para o worker; o
+registro compartilhado guarda referências/dados selecionados, não o grafo
+inteiro. Sem CCG, o runtime segue o caminho convencional. Revisão Git-Aware pode
+receber impactos one-hop confirmados, sempre como evidência contextual adicional
+e nunca como autorização ou conclusão de revisão.
+
+Os parsers/analysis são estáticos para subconjuntos Python, JavaScript e
+TypeScript; relações desconhecidas permanecem desconhecidas. Impacto não afirma
+cobertura transitiva. Ferramentas `graph_search`, `graph_context`,
+`graph_impact` e `graph_status` são registradas no servidor MCP AgentFlow atual;
+CLI usa `agentflow graph`. Não há segundo servidor MCP nem store operacional.
+
+## Memória ASE e protocolo interno ACP
+
+Memória especializada ocupa o SQLite operacional e usa eventos append-only.
+Promoção consulta checkpoint APL íntegro e política de validação identificada;
+escopos ampliados exigem testemunha independente. O `SharedContextRegistry`
+recebe somente referências recuperadas, não cópias integrais de experiências.
+Perfis são temporários por tarefa e delegados pelo `SubagentDispatcher` anterior.
+ACP v1 é contrato interno puro; preserva correlação, autorização e evidências,
+com digest e fallback completo. MCP público continua JSON-RPC.
+
+## ACR controlado e ASE inicial
+
+`CapabilitySession` é o ponto de uso controlado. `MCPToolDispatcher` negocia
+stdio, valida argumentos suportados e persiste intenção antes de `tools/call`.
+Resultados incertos bloqueiam replay da mesma operação; o journal fica no
+SQLite operacional e a observação no `LiveEventBus`. APL é revalidado por uso.
+O ASE compõe perfis versionados e entrega requisitos ao ACR; delegação continua
+no `SubagentDispatcher`. Perfis não concedem capacidades nem alteram grants.
+
+## Clientes locais e autorização operacional
+
+CLI e MCP stdio herdam as permissões da conta do sistema operacional. O produto
+não autentica clientes locais nem separa clientes da mesma conta. Consultas
+observam os arquivos acessíveis à conta. APL permanece responsável por verificar
+escopo e limites de cada ação de execução; seleção de capacidade não concede
+permissão por si só. Esta decisão substitui a pendência anterior de identidade
+MCP para leitura local.
+
+O ACR consulta `AgentDiscovery` e fontes explicitamente fornecidas para montar
+o catálogo. Diferencia disponibilidade e proveniência; seleção por escopo é
+consultiva e não altera grants APL.
+Para ferramentas despachadas pelo AgentFlow, `CapabilitySession` aplica a
+seleção mínima e chama o verificador injetado antes de cada uso. O runtime
+nega requisitos sem esse verificador. O contrato não garante isolamento das
+ferramentas internas de provedores cuja CLI não oferece restrição verificável.
+
+## EGM: isolamento de autor e revisor
+
+EGM estende os handoffs validados de `planning.handoff` e usa o papel adversarial
+existente de `SubagentDispatcher`. `review/egm.py` constrói um pacote Goldfish a
+partir apenas do handoff e snapshots dos artefatos listados; inclui digest e
+valida achados contra linhas exatas. `AutonomousRuntime.review_goldfish` faz o
+dispatch e emite eventos no `LiveEventBus`. Não encaminha histórico de conversa.
+O adapter/provider precisa cumprir a chamada isolada; AgentFlow não afirma
+garantia interna de um provider que reutilize sessões fora desse contrato.
+
+Goldfish é consultivo. Não corrige nem grava arquivos; correção e aceitação
+continuam no Git-Aware Review, executor autorizado e gates APL existentes.
+Fronteiras de escrita são parte dos controles transversais de AF-EGM-07, não do
+ID AF-EGM-09. O caminho de revisão EGM transporta cada pacote por ACP com
+referência SharedContext e digest verificado; ASD é opcional e falha para o
+envelope integral. Isso verifica AF-EGM-09 localmente, não uma inferência real.
+Autoria de especificações e conexão de contexto arquitetural ao Elephant ainda
+seguem pendentes em AF-EGM-08; drift report também permanece posterior. Estado
+verificável e lacuna histórica da especificação local ficam em
+`requirements/egm.md`.
+
+## Evolução avançada — contratos incrementais
+
+`LiveEventBus` permanece a fonte de eventos operacionais para Worker e MCP.
+Retenção remove apenas prefixos dispensáveis, sem renumerar sequência ou apagar
+marcos terminais/revisão/recuperação. Cursor vencido é explícito. Estado de
+worker é projeção das tabelas de heartbeat existentes; atraso isolado não muda
+o estado operacional. Narrativa aponta para a sequência persistida de origem.
+Correlação consulta journals APL/revisão por chaves oficiais sem duplicar
+payloads. MCP stdio não autentica o cliente; `run_id` é seletor, não credencial.
+Consultas incrementais usam sequência SQLite persistida; a primeira fatia
+expõe cursor de retomada e indicador de próxima página sem alterar eventos.
+ACR deverá aplicar autorização no ponto de execução APL; ASE compõe perfis e
+solicita capacidades, enquanto `SubagentDispatcher` delega. ACP/ASD serão
+contratos internos versionados, preservando MCP JSON-RPC e fallback completo.
+Roteamento usa configuração global e fallback autorizado; autonomia reutiliza
+runtime, checkpoints e revisão Git existentes.
+
 ## Revisão Git incremental e correção — fatia E–G
 
 A [ADR 0026](decisions/0026-git-aware-review-and-corrections.md) integra baseline
@@ -455,7 +557,7 @@ Build registra commit/tree e snapshot digest, gate/run de origem, builder e vers
 - Build possui proveniência e digest verificável; entrega desabilitada por padrão, separada e autorizada por operação/destino.
 - Local e Docker são runtimes distintos; Docker é opcional. CI/plataformas testam capacidades disponíveis e reportam indisponíveis sem alegar isolamento.
 
-Ver [plano e ordem F5-01–F5-10](implementation-plan.md#fase-5--validação-independente-quality-gates-e-entrega) e [ADR 0005](decisions/0005-phase-5-validation-delivery.md).
+Ver [plano histórico e ordem F5-01–F5-10](implementation-plan-history.md#fase-5--validação-independente-quality-gates-e-entrega) e [ADR 0005](decisions/0005-phase-5-validation-delivery.md).
 
 ## Fase 6 — ecossistema de adaptadores e integração opcional
 

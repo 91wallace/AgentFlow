@@ -6,7 +6,7 @@ are selected locally and are never accepted from planner output.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import base64
 import hashlib
 import importlib.util
@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 from typing import Any
 
 from agentflow.planning import load_plan
@@ -39,13 +40,21 @@ class ValidationCheck:
     package_directory: str = ""
     script_name: str = ""
     script_digest: str = ""
+    timeout_seconds: int = 600
+    idle_timeout_seconds: int = 180
+    criterion_ids: tuple[str, ...] = ()
 
     def to_mapping(self) -> dict[str, Any]:
-        return {"id": self.check_id, "label": self.label,
+        result = {"id": self.check_id, "label": self.label,
                 "executable": self.executable, "sha256": self.executable_digest,
                 "arguments": list(self.arguments), "version": self.version,
                 "package_directory": self.package_directory,
-                "script_name": self.script_name, "script_sha256": self.script_digest}
+                "script_name": self.script_name, "script_sha256": self.script_digest,
+                "timeout_seconds": self.timeout_seconds,
+                "idle_timeout_seconds": self.idle_timeout_seconds}
+        if self.criterion_ids:
+            result["criterion_ids"] = list(self.criterion_ids)
+        return result
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,9 @@ class InitialPlanningContext:
     validation_scope_paths: tuple[str, ...] = ()
     master_plan: str = ""
     master_reference: Any = None
+    candidate_files: tuple[str, ...] = ()
+    relevant_context: tuple[dict[str, str], ...] = ()
+    code_graph_context: dict[str, Any] | None = None
 
     def to_mapping(self) -> dict[str, Any]:
         return {
@@ -78,15 +90,19 @@ class InitialPlanningContext:
             "master_plan_markdown": self.master_plan if self.master_reference is None else "",
             "master_plan_context": json.loads(self.master_plan) if self.master_reference and self.master_plan else None,
             "master_plan_reference": self.master_reference.reference() if self.master_reference else None,
-            "workspace_files": list(self.inventory),
+            "workspace_files": list(self.candidate_files or self.inventory[:200]),
+            "workspace_file_count": len(self.inventory),
+            "workspace_files_truncated": len(self.candidate_files or self.inventory[:200]) < len(self.inventory),
+            "relevant_context": list(self.relevant_context),
+            "code_graph_context": self.code_graph_context,
             "technology_markers": list(self.technologies),
             "allowed_scope_paths": list(self.allowed_paths),
             "workspace_inventory_digest": self.workspace_digest,
             "validation": {
                 "checks": [item.to_mapping() for item in self.strategy.checks],
                 "platform": self.strategy.host_platform,
-                "behavior": "execute only statically discovered allowlisted project checks; no shell",
-                "objective_artifacts_required": True,
+                "behavior": "execute only statically discovered, task-related allowlisted checks; no shell; broad suites require an explicit task",
+                "objective_artifacts_required": False,
             },
             "limits": {"tasks": 12, "criteria_per_task": 8,
                        "scope_paths_per_task": 32},
@@ -99,6 +115,46 @@ _SECRET_PARTS = {".git", ".agentflow", ".venv", "venv", "node_modules",
                  "autonomous-development-runner", "credentials", "secrets"}
 _SECRET_SUFFIXES = (".pem", ".p12", ".pfx", ".key", ".sqlite", ".sqlite3",
                     ".db", ".token")
+
+
+def initial_plan_contract(context: InitialPlanningContext) -> dict[str, Any]:
+    """Single machine-readable planning contract shared with prompt construction."""
+    reserved_task_ids = _historical_task_ids(context.workspace)
+    return {
+        "required_top_level": ["schema_version", "title", "rationale", "tasks", "completion_condition"],
+        "task_required": ["id", "title", "description", "depends_on", "paths",
+                          "acceptance_criteria"],
+        "task_optional": ["artifact_checks"],
+        "id_pattern": _ID.pattern,
+        "reserved_historical_task_ids": sorted(reserved_task_ids),
+        "allowed_scope_paths": list(context.allowed_paths),
+        "scope_rule": "tasks[].paths entries must exactly match allowed_scope_paths values (scope roots)",
+        "artifact_checks": {"required_per_criterion": False, "path": "relative project file path",
+                            "kind_values": ["exists", "nonempty", "json", "contains", "contains_casefolded"],
+                            "expected": {"exists": "", "nonempty": "", "json": "",
+                                         "contains": "exact non-empty UTF-8 text",
+                                         "contains_casefolded": "non-empty UTF-8 text; Unicode casefold only"}},
+        "limits": {"tasks": 12, "criteria_per_task": 8, "scope_paths_per_task": 32,
+                   "artifact_checks_per_task": 16},
+    }
+
+
+def _historical_task_ids(workspace: Path) -> set[str]:
+    """Return IDs from persisted plans without changing those historical plans."""
+    historical: set[str] = set()
+    plans_root = workspace / ".agentflow"
+    if not plans_root.is_dir():
+        return historical
+    candidates = [plans_root / "tasks.toml", *plans_root.glob("objective-plans/**/tasks.toml")]
+    for task_file in candidates:
+        if not task_file.is_file():
+            continue
+        try:
+            prior = load_plan(task_file.parent)
+        except Exception:
+            continue
+        historical.update(task.id for task in prior.tasks)
+    return historical
 
 
 def _sensitive_path(relative: str) -> bool:
@@ -220,8 +276,6 @@ def _python_checks(root: Path, files: tuple[str, ...], technologies: tuple[str, 
                   if ((Path(item).name.casefold().startswith("test_")
                        and Path(item).suffix.casefold() == ".py")
                       or Path(item).name.casefold().endswith("_test.py"))]
-    if not test_files:
-        return []
     candidates = ([root / ".venv" / "Scripts" / "python.exe",
                    root / ".venv" / "bin" / "python"] if os.name == "nt" else
                   [root / ".venv" / "bin" / "python",
@@ -347,6 +401,102 @@ def detect_validation_strategy(root: Path) -> ValidationStrategy:
                               agentflow_digest, platform_name, tuple(checks))
 
 
+_CONTEXT_STOPWORDS = {"the", "and", "for", "with", "from", "this", "that", "when", "where",
+                     "what", "how", "into", "about", "para", "com", "sem", "uma", "uns",
+                     "que", "dos", "das", "por", "the", "and", "use", "using"}
+_CONTEXT_DOMAINS = {
+    "planning": ("plan", "planej", "apl", "scope", "escopo", "tarefa", "objective"),
+    "verification": ("gate", "valid", "verif", "accept", "aceit", "criterion", "criterio", "artifact"),
+    "observability": ("metric", "telemet", "observ", "token", "cost", "custo"),
+    "cli": ("cli", "tui", "terminal", "interactive", "interativ"),
+}
+_DOMAIN_FILES = {
+    "planning": ("src/agentflow/apl/initial_planning.py", "src/agentflow/apl/codex_planner.py",
+                 "tests/test_apl_initial_planning.py", "docs/requirements/platform.md",
+                 "docs/requirements/apb.md", "docs/requirements/ccg.md"),
+    "verification": ("src/agentflow/validation/objective_gate.py", "src/agentflow/apl/code_review.py",
+                     "tests/test_objective_gate.py", "docs/requirements/verification.md",
+                     "docs/requirements/platform.md"),
+    "observability": ("src/agentflow/observability.py", "src/agentflow/apl/codex_execution.py",
+                      "tests/test_observability_v2.py", "docs/requirements/observability.md"),
+    "cli": ("src/agentflow/interactive_session.py", "tests/test_interactive_session.py",
+            "docs/requirements/cli.md"),
+}
+
+def _fold_search(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+def _planning_context(root: Path, objective: str, inventory: tuple[str, ...]):
+    """Select bounded, local planning references; CCG is read only when already indexed."""
+    folded_objective = _fold_search(objective)
+    words = {word for word in re.findall(r"[a-z0-9_-]+", folded_objective)
+             if len(word) > 2 and word not in _CONTEXT_STOPWORDS}
+    inventory_set = set(inventory)
+    selected: list[str] = []
+    domains = [name for name, triggers in _CONTEXT_DOMAINS.items()
+               if any(trigger in folded_objective for trigger in triggers)]
+    for path in ("AGENTS.md", "README.md", "docs/requirements/index.md"):
+        if path in inventory_set:
+            selected.append(path)
+    for domain in domains:
+        selected.extend(path for path in _DOMAIN_FILES[domain] if path in inventory_set)
+    scored = []
+    for path in inventory:
+        folded_path = _fold_search(path.replace("_", " ").replace("-", " "))
+        overlap = sum(1 for word in words if word in folded_path)
+        if overlap:
+            scored.append((-overlap, path.casefold(), path))
+    selected.extend(item[2] for item in sorted(scored)[:80])
+    candidate_files = tuple(dict.fromkeys(selected))[:120]
+
+    excerpts: list[dict[str, str]] = []
+    for path in candidate_files:
+        if not (path == "AGENTS.md" or path == "README.md"
+                or path.startswith("docs/requirements/") or path in {"docs/apl.md"}):
+            continue
+        source = root.joinpath(*PurePosixPath(path).parts)
+        try:
+            if source.is_symlink() or source.stat().st_size > 128 * 1024:
+                continue
+            lines = source.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        if path == "AGENTS.md":
+            excerpt = "\n".join(lines)[:5000]
+        else:
+            hits = [index for index, line in enumerate(lines)
+                    if any(word in _fold_search(line) for word in words)]
+            chosen: set[int] = set()
+            for index in hits[:30]:
+                chosen.update(range(max(0, index - 1), min(len(lines), index + 2)))
+            if not chosen:
+                chosen.update(range(min(12, len(lines))))
+            excerpt = "\n".join(f"{index + 1}: {lines[index]}" for index in sorted(chosen))[:6000]
+        if excerpt:
+            excerpts.append({"path": path, "sha256": _file_digest(source), "text": excerpt})
+        if len(excerpts) >= 6:
+            break
+
+    graph_context = None
+    try:
+        from agentflow.ccg_integration import CodeGraphService
+        graph = CodeGraphService(root)
+        status = graph.status()
+        if status.get("indexed") is True:
+            matches = graph.search(objective, limit=12).get("results", [])
+            graph_context = {"status": status.get("freshness"),
+                             "generation": status.get("graph_generation"),
+                             "matches": [{key: match.get(key) for key in ("path", "name", "qualified_name", "kind", "line")}
+                                         for match in matches[:12] if isinstance(match, dict)]}
+            graph_paths = [match.get("path") for match in graph_context["matches"]
+                           if isinstance(match.get("path"), str) and match["path"] in inventory_set]
+            candidate_files = tuple(dict.fromkeys((*graph_paths, *candidate_files)))[:120]
+    except (ImportError, OSError, ValueError, RuntimeError):
+        graph_context = None
+    return candidate_files, tuple(excerpts), graph_context
+
+
 def create_context(root: Path, objective: str) -> InitialPlanningContext:
     objective = objective.strip()
     if not objective:
@@ -379,9 +529,11 @@ def create_context(root: Path, objective: str) -> InitialPlanningContext:
     allowed = {item for item in allowed if item and not _sensitive_path(item)}
     if not allowed:
         raise InitialPlanningError("workspace_has_no_safe_initial_scope")
+    candidates, excerpts, graph_context = _planning_context(root, objective, inventory)
     return InitialPlanningContext(objective, root, inventory, technologies,
                                   tuple(sorted(allowed)), workspace_digest, strategy,
-                                  tuple(sorted(validation_scope)))
+                                  tuple(sorted(validation_scope)), candidate_files=candidates,
+                                  relevant_context=excerpts, code_graph_context=graph_context)
 
 
 def _require_text(value: Any, where: str, *, max_bytes: int = 2048) -> str:
@@ -395,6 +547,100 @@ def _id(value: Any, where: str) -> str:
     if type(value) is not str or not _ID.fullmatch(value):
         raise InitialPlanningError(f"initial_plan_{where}_invalid")
     return value
+
+
+def normalize_initial_plan_ids(data: Any, workspace: Path) -> tuple[Any, tuple[dict, ...]]:
+    """Normalize operational IDs without changing task intent or relationships.
+
+    Invalid IDs and IDs already present in accepted historical plans are mapped
+    deterministically. Dependency references follow the exact old ID mapping;
+    ambiguous duplicates are left for the normal validator to reject.
+    """
+    import copy
+    if type(data) is not dict or type(data.get("tasks")) is not list:
+        return data, ()
+    historical = _historical_task_ids(workspace)
+    normalized = copy.deepcopy(data)
+    tasks = normalized["tasks"]
+    old_counts: dict[str, int] = {}
+    for task in tasks:
+        if type(task) is dict and type(task.get("id")) is str:
+            old_counts[task["id"]] = old_counts.get(task["id"], 0) + 1
+    mapping: dict[str, str] = {}
+    reserved = set(historical)
+    changes = []
+    for index, task in enumerate(tasks):
+        if type(task) is not dict or type(task.get("id")) is not str:
+            continue
+        original = task["id"]
+        if _ID.fullmatch(original) and original not in reserved:
+            reserved.add(original)
+            continue
+        if old_counts[original] > 1:
+            continue  # references are ambiguous; validator must reject safely
+        title = task.get("title", "")
+        title_text = title.casefold() if type(title) is str else ""
+        stem = re.sub(r"[^a-z0-9]+", "-", title_text).strip("-")[:32]
+        base = stem if stem and stem[0].isalpha() else f"task-{index + 1}"
+        candidate, suffix = base[:48], 1
+        while candidate in reserved:
+            suffix += 1
+            tail = f"-{suffix}"
+            candidate = base[:48-len(tail)] + tail
+        task["id"] = candidate
+        mapping[original] = candidate
+        reserved.add(candidate)
+        changes.append({"field": f"tasks[{index}].id", "from": original, "to": candidate})
+    if mapping:
+        for task in tasks:
+            if type(task) is dict and type(task.get("depends_on")) is list:
+                task["depends_on"] = [mapping.get(dep, dep) if type(dep) is str else dep
+                                       for dep in task["depends_on"]]
+    for task_index, task in enumerate(tasks):
+        if type(task) is not dict or type(task.get("acceptance_criteria")) is not list:
+            continue
+        criteria = task["acceptance_criteria"]
+        counts: dict[str, int] = {}
+        for item in criteria:
+            if type(item) is dict and type(item.get("id")) is str:
+                counts[item["id"]] = counts.get(item["id"], 0) + 1
+        criterion_map = {}
+        criterion_reserved = set()
+        for criterion_index, item in enumerate(criteria):
+            if type(item) is not dict or type(item.get("id")) is not str:
+                continue
+            original = item["id"]
+            if _ID.fullmatch(original) and original not in criterion_reserved:
+                criterion_reserved.add(original)
+                continue
+            if counts[original] > 1:
+                continue
+            base = re.sub(r"[^a-z0-9]+", "-", str(item.get("description", "")).casefold()).strip("-")[:32]
+            if not base or not base[0].isalpha():
+                base = f"criterion-{criterion_index + 1}"
+            candidate, suffix = base[:48], 1
+            while candidate in criterion_reserved:
+                suffix += 1
+                tail = f"-{suffix}"
+                candidate = base[:48-len(tail)] + tail
+            item["id"] = candidate
+            criterion_map[original] = candidate
+            criterion_reserved.add(candidate)
+            changes.append({"field": f"tasks[{task_index}].acceptance_criteria[{criterion_index}].id",
+                            "from": original, "to": candidate})
+        if criterion_map:
+            for check in task.get("artifact_checks", []):
+                if (type(check) is dict and type(check.get("criterion_id")) is str
+                        and check.get("criterion_id") in criterion_map):
+                    check["criterion_id"] = criterion_map[check["criterion_id"]]
+        for check_index, check in enumerate(task.get("artifact_checks", [])):
+            if (type(check) is dict and type(check.get("kind")) is str
+                    and check.get("kind") in {"exists", "nonempty", "json"}
+                    and type(check.get("expected")) is str and check["expected"]):
+                changes.append({"field": f"tasks[{task_index}].artifact_checks[{check_index}].expected",
+                                "from": "<non-empty>", "to": ""})
+                check["expected"] = ""
+    return normalized, tuple(changes)
 
 
 def validate_initial_plan(data: Any, context: InitialPlanningContext) -> dict:
@@ -465,27 +711,38 @@ def validate_initial_plan(data: Any, context: InitialPlanningContext) -> dict:
                     or pure.parts[0] not in context.allowed_paths):
                 raise InitialPlanningError(f"initial_plan_task_{task_id}_artifact_path_invalid")
             kind = artifact["kind"]
-            if type(kind) is not str or kind not in {"exists", "nonempty", "json", "contains"}:
+            if type(kind) is not str or kind not in {"exists", "nonempty", "json", "contains", "contains_casefolded"}:
                 raise InitialPlanningError(f"initial_plan_task_{task_id}_artifact_kind_invalid")
             expected = artifact["expected"]
             if type(expected) is not str or len(expected.encode("utf-8")) > 1024:
                 raise InitialPlanningError(f"initial_plan_task_{task_id}_artifact_expected_invalid")
-            if kind == "contains" and not expected:
+            if kind in {"contains", "contains_casefolded"} and not expected:
                 raise InitialPlanningError(f"initial_plan_task_{task_id}_artifact_expected_required")
-            if kind != "contains" and expected:
+            if kind not in {"contains", "contains_casefolded"} and expected:
                 raise InitialPlanningError(f"initial_plan_task_{task_id}_artifact_unexpected_value")
             artifact_criteria.add(criterion_id)
             normalized_artifacts.append({"criterion_id": criterion_id, "path": artifact_path,
                                          "kind": kind, "expected": expected})
             paths = sorted(set(paths) | {pure.parts[0]})
-        if artifact_criteria != criterion_ids:
-            raise InitialPlanningError(f"initial_plan_task_{task_id}_objective_artifacts_required")
+        if not artifact_criteria.issubset(criterion_ids):
+            raise InitialPlanningError(f"initial_plan_task_{task_id}_artifact_criterion_invalid")
         paths = sorted(set(paths) | set(context.validation_scope_paths))
         if len(paths) > 32:
             raise InitialPlanningError(f"initial_plan_task_{task_id}_scope_limit_exceeded")
         tasks.append({"id": task_id, "title": task_title, "description": description,
                       "depends_on": sorted(dependencies), "paths": sorted(paths),
                       "criteria": normalized_criteria, "artifact_checks": normalized_artifacts})
+        planned_task = tasks[-1]
+        covered = artifact_criteria | {
+            criterion for check in _task_validation_checks(
+                context.strategy.checks, planned_task, context.inventory)
+            for criterion in check.criterion_ids
+        }
+        missing_evidence = criterion_ids - covered
+        if missing_evidence:
+            raise InitialPlanningError(
+                f"initial_plan_task_{task_id}_validation_evidence_missing:"
+                + ",".join(sorted(missing_evidence)))
     if any(dep not in seen for task in tasks for dep in task["depends_on"]):
         raise InitialPlanningError("initial_plan_dependency_missing")
     if any(dep == task["id"] for task in tasks for dep in task["depends_on"]):
@@ -514,6 +771,135 @@ def _toml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+_TEST_SUFFIXES = (".test.py", "_test.py", ".test.js", ".test.jsx", ".test.ts",
+                 ".test.tsx", ".spec.js", ".spec.jsx", ".spec.ts", ".spec.tsx")
+
+
+def _is_test_path(path: str) -> bool:
+    name = Path(path).name.casefold()
+    return (name.startswith("test_") and name.endswith(".py")
+            or name.endswith(_TEST_SUFFIXES))
+
+
+def _documentation_only_task(task: dict) -> bool:
+    paths = [*task.get("paths", ()),
+             *(item.get("path", "") for item in task.get("artifact_checks", ())
+               if isinstance(item, dict))]
+    paths = [path.replace("\\", "/").strip("/").casefold() for path in paths if path]
+    if not paths:
+        return False
+    prose_suffixes = (".md", ".mdx", ".rst", ".txt", ".adoc")
+    return all(path == "docs" or path.startswith("docs/") or
+               ("/" not in path and path.endswith(prose_suffixes)) for path in paths)
+
+
+_TEST_STOPWORDS = {"add", "and", "the", "for", "with", "from", "when", "after",
+                   "before", "existing", "requested", "project", "tests", "test",
+                   "focused", "behavior", "criteria", "criterion", "verify", "verification",
+                   "implement", "implementation", "feature", "task", "code", "changes"}
+
+
+def _task_validation_checks(checks: tuple[ValidationCheck, ...], task: dict,
+                            inventory: tuple[str, ...]) -> tuple[ValidationCheck, ...]:
+    """Bind each task gate only to tests named by its deliverables or affected modules."""
+    artifacts = task.get("artifact_checks", ())
+    documentation_only = _documentation_only_task(task)
+    artifact_paths = [item.get("path", "") for item in artifacts if isinstance(item, dict)]
+    test_paths = [path for path in artifact_paths if _is_test_path(path)]
+    candidates = [path for path in inventory if _is_test_path(path)]
+    source_stems = {Path(path).stem.casefold().removeprefix("test_").removesuffix("_test")
+                    for path in artifact_paths
+                    if path.casefold().endswith((".py", ".js", ".jsx", ".ts", ".tsx"))
+                    and not _is_test_path(path)}
+    for candidate in candidates:
+        stem = Path(candidate).stem.casefold().removeprefix("test_").removesuffix("_test")
+        if stem in source_stems or any(source and source in stem for source in source_stems):
+            test_paths.append(candidate)
+    criteria = task.get("criteria", task.get("acceptance_criteria", ()))
+    criterion_tokens = {}
+    for item in criteria:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            criterion_tokens[str(item[0])] = set(re.findall(
+                r"[a-z0-9]+", f"{item[0]} {item[1]}".casefold())) - _TEST_STOPWORDS
+        elif isinstance(item, dict):
+            criterion_tokens[str(item.get("id", ""))] = set(re.findall(
+                r"[a-z0-9]+", f"{item.get('id', '')} {item.get('description', '')}".casefold())) - _TEST_STOPWORDS
+    matched = {criterion for criterion, words in criterion_tokens.items()
+               if words and any(words & set(re.findall(
+                   r"[a-z0-9]+", Path(path).stem.casefold())) for path in test_paths)}
+    if len(criterion_tokens) > 1:
+        scoped_roots = tuple(task.get("paths", ()))
+        test_root = next((root for root in scoped_roots
+                          if root.casefold() in {"tests", "test", "__tests__"}), "")
+        if test_root:
+            test_paths.extend(f"{test_root}/test_{criterion.replace('-', '_')}.py"
+                              for criterion in criterion_tokens if criterion not in matched)
+            test_paths = list(dict.fromkeys(test_paths))[:8]
+    if not test_paths:
+        fields = [task.get("id", ""), task.get("title", "")]
+        fields.extend(f"{item[0]} {item[1]}" for item in task.get("criteria", ())
+                      if isinstance(item, (tuple, list)) and len(item) >= 2)
+        fields.extend(item.get("id", "") + " " + item.get("description", "")
+                      for item in task.get("acceptance_criteria", ()) if isinstance(item, dict))
+        tokens = {part for field in fields for part in re.findall(r"[a-z0-9]+", field.casefold())
+                  if len(part) > 2 and part not in _TEST_STOPWORDS}
+        scored = []
+        for path in candidates:
+            stem = Path(path).stem.casefold().replace("test_", "").replace("_test", "")
+            stem_tokens = set(re.findall(r"[a-z0-9]+", stem))
+            score = len(tokens & stem_tokens)
+            if score >= 1:
+                scored.append((score, path))
+        test_paths.extend(path for _score, path in sorted(scored, key=lambda item: (-item[0], item[1]))[:4])
+        if not test_paths:
+            scoped_roots = tuple(task.get("paths", ()))
+            test_root = next((root for root in scoped_roots
+                              if root.casefold() in {"tests", "test", "__tests__"}), "")
+            if test_root:
+                if len(criterion_tokens) == 1 and candidates:
+                    test_paths = [path for path in candidates
+                                  if path == test_root or path.startswith(test_root.rstrip("/") + "/")]
+                else:
+                    test_paths = [f"{test_root}/test_{criterion.replace('-', '_')}.py"
+                                  for criterion in criterion_tokens]
+    test_paths = list(dict.fromkeys(test_paths))[:8]
+    selected: list[ValidationCheck] = []
+    for check in checks:
+        if check.check_id == "python-pytest":
+            if documentation_only:
+                continue
+            if test_paths:
+                covered = tuple(criterion for criterion, tokens in criterion_tokens.items()
+                                if any(len(tokens & set(re.findall(
+                                    r"[a-z0-9]+", Path(path).stem.casefold()))) >= 1
+                                       for path in test_paths))
+                if (not covered and len(criterion_tokens) == 1
+                        and (any(path in artifact_paths for path in test_paths)
+                             or any(any(path == root or path.startswith(root.rstrip("/") + "/")
+                                        for root in task.get("paths", ()))
+                                     for path in test_paths))):
+                    covered = tuple(criterion_tokens)
+                if not covered:
+                    continue
+                selected.append(replace(check, label="pytest " + ", ".join(test_paths),
+                                        arguments=(*check.arguments, *test_paths),
+                                        criterion_ids=covered))
+            continue
+        if check.check_id == "python-unittest":
+            continue
+        package = check.package_directory.rstrip("/")
+        related = any(not package or path == package or path.startswith(package + "/")
+                      for path in artifact_paths)
+        if related and test_paths:
+            selected.append(check)
+    return tuple(selected)
+
+
+def _task_validation_coverage(task: dict, checks: tuple[ValidationCheck, ...]) -> set[str]:
+    return ({item.get("criterion_id") for item in task.get("artifact_checks", ())}
+            | {criterion for check in checks for criterion in check.criterion_ids})
+
+
 def plan_toml_documents(data: dict, context: InitialPlanningContext) -> tuple[str, str]:
     project_slug = re.sub(r"[^a-z0-9-]+", "-", context.workspace.name.casefold()).strip("-")
     project_id = (project_slug[:40] or "local-project")
@@ -528,12 +914,28 @@ def plan_toml_documents(data: dict, context: InitialPlanningContext) -> tuple[st
         command_id = f"verify-{task['id']}"
         criterion_ids = [item[0] for item in task["criteria"]]
         criteria_json = json.dumps(criterion_ids, separators=(",", ":"))
+        task_checks = _task_validation_checks(context.strategy.checks, task, context.inventory)
+        planned_tests = {}
+        for check in task_checks:
+            if check.check_id != "python-pytest":
+                continue
+            for criterion in check.criterion_ids:
+                for path in check.arguments:
+                    if _is_test_path(path) and path not in context.inventory:
+                        planned_tests.setdefault(criterion, set()).add(path)
+        task_description = task["description"]
+        if planned_tests:
+            planned_test_lines = sorted({path for paths in planned_tests.values() for path in paths})
+            task_description += (
+                "\n\nCreate these planned functional tests as part of this task; "
+                "the acceptance gate will execute them:\n" + "\n".join(planned_test_lines))
         checks_json = base64.urlsafe_b64encode(json.dumps(
-            [item.to_mapping() for item in context.strategy.checks],
+            [item.to_mapping() for item in task_checks],
             sort_keys=True, separators=(",", ":")).encode("utf-8")).decode("ascii")
         artifacts_json = base64.urlsafe_b64encode(json.dumps(
             task["artifact_checks"], sort_keys=True, separators=(",", ":")
         ).encode("utf-8")).decode("ascii")
+        timeout_seconds = min(1860, max((item.timeout_seconds for item in task_checks), default=60) + 60)
         arguments = ["-m", "agentflow.validation.objective_gate", "--gate-id", "{gate_id}",
                      "--definition-revision", "{definition_revision}", "--snapshot-digest",
                      "{snapshot_digest}", "--criteria-json", criteria_json,
@@ -550,7 +952,7 @@ def plan_toml_documents(data: dict, context: InitialPlanningContext) -> tuple[st
         task_lines.extend([
             "", "[[tasks]]", f"id = {_toml_string(task['id'])}",
             f"title = {_toml_string(task['title'])}",
-            f"description = {_toml_string(task['description'])}",
+            f"description = {_toml_string(task_description)}",
             "depends_on = [" + ", ".join(_toml_string(item) for item in task["depends_on"]) + "]",
             "versioned_paths = [" + ", ".join(_toml_string(item) for item in task["paths"]) + "]",
         ])
@@ -563,7 +965,7 @@ def plan_toml_documents(data: dict, context: InitialPlanningContext) -> tuple[st
                            "version = 1",
                            "criterion_ids = [" + ", ".join(_toml_string(item) for item in criterion_ids) + "]",
                            f"command_id = {_toml_string(command_id)}", "required = true",
-                           "timeout_seconds = 600", "output_limit_bytes = 8388608"])
+                           f"timeout_seconds = {timeout_seconds}", "output_limit_bytes = 8388608"])
     return "\n".join(spec_lines).rstrip() + "\n", "\n".join(task_lines).lstrip() + "\n"
 
 
@@ -731,7 +1133,7 @@ def prepare_objective_plan(root: Path, objective: str, request_id: str,
     persist_plan_manifest(root, request_id, status="planning",
                           objective_digest=objective_digest, detail="initial_plan_started")
     if plan is None:
-        if not context.technologies or not context.allowed_paths:
+        if not context.allowed_paths:
             raise InitialPlanningError("initial_plan_workspace_context_insufficient")
         try:
             staging = target / (".initial-plan-stage-" + hashlib.sha256(

@@ -31,7 +31,8 @@ def test_new_edge_inside_existing_cycle_is_rejected(tmp_path):
                               "security/profile.py": "from agentflow.apl.first import First\n"})
     baseline = audit(root)
     (root / "apl" / "second.py").write_text("from agentflow.security.profile import Profile\n")
-    assert any("New violations" in message for message in baseline_difference(audit(root), baseline))
+    messages = baseline_difference(audit(root), baseline)
+    assert any("New violations" in message and "apl/second.py:1" in message for message in messages)
 
 
 def test_new_cycle_is_rejected_and_fixed_debt_must_be_removed(tmp_path):
@@ -86,6 +87,12 @@ def action(name):
     report = audit(root)
     assert "concrete-agent|agentflow.apl.example|agentflow.agents.codex" in report["violations"]
     assert report["unresolved_dynamic_imports"] == ["agentflow.apl.example: load(name)"]
+    baseline = {"violations": [], "unresolved_dynamic_imports": []}
+    messages = baseline_difference(report, baseline)
+    assert any("load(name) (apl/example.py:5)" in message for message in messages)
+    baseline = {"violations": [], "unresolved_dynamic_imports": []}
+    messages = baseline_difference(report, baseline)
+    assert any("load(name) (apl/example.py:5)" in message for message in messages)
 
 
 def test_contracts_cannot_import_storage_or_io(tmp_path):
@@ -94,6 +101,10 @@ def test_contracts_cannot_import_storage_or_io(tmp_path):
     violations = audit(root)["violations"]
     assert "contract-io|agentflow.apl.contracts|sqlite3" in violations
     assert "contract-to-implementation|agentflow.apl.contracts|agentflow.state.store" in violations
+    details = audit(root)["violation_details"]
+    contract_io = next(item for item in details if item["rule_id"] == "contract-io")
+    assert contract_io["path"] == "apl/contracts.py"
+    assert contract_io["line"] == 1
 
 
 def test_wildcards_in_coordinator_are_not_an_escape_hatch(tmp_path):

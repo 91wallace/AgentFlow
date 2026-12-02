@@ -14,6 +14,7 @@ from test_apl_initial_planning import workspace, proposed
 from agentflow.apl.initial_planning import validate_initial_plan
 
 
+# init-idempotent: existing AgentFlow configuration is preserved on repeated setup.
 def test_init_default_and_legacy_none_are_usable_without_rewriting(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("agentflow.agents.discovery.discover_agents", lambda *a, **kw: [])
     root = workspace(tmp_path)
@@ -26,6 +27,27 @@ def test_init_default_and_legacy_none_are_usable_without_rewriting(tmp_path, cap
     assert load_config(target).effective_agent == "codex"
     assert target.read_bytes() == before
     assert not (root / ".agentflow" / "security-profile.toml").exists()
+
+
+def test_init_repeated_runs_only_create_project_setup(tmp_path, monkeypatch):
+    from test_foundation import git_repo
+    from agentflow.global_config import global_config_path
+
+    root = git_repo(tmp_path / "repo")
+    global_path = tmp_path / "global" / "config.toml"
+    monkeypatch.setenv("AGENTFLOW_GLOBAL_CONFIG", str(global_path))
+    monkeypatch.setattr("agentflow.agents.discovery.discover_agents",
+                        lambda *a, **kw: pytest.fail("init must not discover agents"))
+    assert main(["init", "--path", str(root), "--non-interactive"]) == 0
+    config = root / ".agentflow" / "config.toml"
+    first_bytes = config.read_bytes()
+    marker = root / ".agentflow" / "user-work.txt"
+    marker.write_text("keep")
+    assert main(["init", "--path", str(root), "--non-interactive"]) == 0
+    assert config.read_bytes() == first_bytes
+    assert marker.read_text() == "keep"
+    assert not global_path.exists()
+    assert global_config_path() == global_path
 
 
 @pytest.mark.parametrize("explicit_file", [False, True])

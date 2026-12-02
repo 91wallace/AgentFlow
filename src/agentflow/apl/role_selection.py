@@ -28,7 +28,7 @@ def binding_for(report, *, provider="", model=""):
         observation.adapter_id, observation.version, observation.executable,
         report.descriptor.api_version, selection, status,
         json.dumps(asdict(report.capabilities) if report.capabilities else None, sort_keys=True),
-        observation.source)
+        observation.source, "configured")
 
 
 def validate_roles(roles: ExecutionRoles, reports):

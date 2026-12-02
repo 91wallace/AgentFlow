@@ -19,6 +19,8 @@ class RoleBinding:
     model_status: str = "cli-default"
     capabilities_json: str = "null"
     availability_source: str = "unknown"
+    selection_authority: str = "unbound"
+    selection_policy_digest: str = ""
 
     def __post_init__(self):
         if not re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", self.agent_id):
@@ -32,6 +34,13 @@ class RoleBinding:
             raise ValueError("model selection/status mismatch")
         if self.model_selection and self.model_selection.agent_id != self.agent_id:
             raise ValueError("role/model agent mismatch")
+        if self.selection_authority not in {"unbound", "configured", "native_authenticated_cli",
+                                            "authorized_alternative"}:
+            raise ValueError("invalid role selection authority")
+        if (self.selection_authority == "authorized_alternative") != bool(self.selection_policy_digest):
+            raise ValueError("routed assignment requires policy digest")
+        if self.selection_policy_digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", self.selection_policy_digest):
+            raise ValueError("invalid selection policy digest")
 
     @property
     def agent(self):
@@ -73,6 +82,8 @@ class ExecutionRoles:
         bindings = {}
         for role in ROLE_NAMES:
             data = dict(value[role])
+            data.setdefault("selection_authority", "configured")
+            data.setdefault("selection_policy_digest", "")
             selection = data.get("model_selection")
             data["model_selection"] = ModelSelectionRequest(**selection) if selection is not None else None
             bindings[role] = RoleBinding(**data)

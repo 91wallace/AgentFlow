@@ -35,6 +35,7 @@ class Import:
     deferred: bool
     line: int
     exported_as: str = ""
+    path: str = ""
 
 
 def component(module):
@@ -42,10 +43,11 @@ def component(module):
 
 
 class Scanner(ast.NodeVisitor):
-    def __init__(self, module, package, known):
+    def __init__(self, module, package, known, path):
         self.module, self.package, self.known = module, package, known
+        self.path = path
         self.kind, self.deferred, self.module_scope = "runtime", False, True
-        self.imports, self.unresolved = [], []
+        self.imports, self.unresolved, self.unresolved_details = [], [], []
         self.typing_aliases, self.type_flags, self.importlib_aliases, self.loaders = set(), set(), set(), set()
 
     def condition(self, node):
@@ -90,7 +92,8 @@ class Scanner(ast.NodeVisitor):
 
     def add(self, target, symbol, line, exported_as=""):
         self.imports.append(Import(self.module, target, symbol, self.kind, self.deferred, line,
-                                   exported_as if self.module_scope and self.kind == "runtime" else ""))
+                                   exported_as if self.module_scope and self.kind == "runtime" else "",
+                                   self.path))
 
     def visit_Import(self, node):
         for alias in node.names:
@@ -130,17 +133,21 @@ class Scanner(ast.NodeVisitor):
                         target = resolve_name(target, self.package)
                     else:
                         self.unresolved.append(f"{self.module}: {ast.unparse(node)}")
+                        self.unresolved_details.append({"path": self.path, "line": node.lineno,
+                                                        "module": self.module, "expression": ast.unparse(node)})
                         self.generic_visit(node)
                         return
                 self.add(target, "", node.lineno)
             else:
                 self.unresolved.append(f"{self.module}: {ast.unparse(node)}")
+                self.unresolved_details.append({"path": self.path, "line": node.lineno,
+                                                "module": self.module, "expression": ast.unparse(node)})
         self.generic_visit(node)
 
 
 def scan_package(root):
     root = Path(root)
-    sources, packages = {}, set()
+    sources, source_paths, packages = {}, {}, set()
     for path in sorted(root.rglob("*.py")):
         parts = path.relative_to(root).with_suffix("").parts
         if parts[-1] == "__init__":
@@ -149,14 +156,21 @@ def scan_package(root):
         else:
             module = ".".join(("agentflow", *parts))
         sources[module] = path.read_text(encoding="utf-8-sig")
+        source_paths[module] = path.relative_to(root).as_posix()
     imports, unresolved = [], []
+    unresolved_details = []
     for module, source in sorted(sources.items()):
         package = module if module in packages else module.rpartition(".")[0]
-        scanner = Scanner(module, package, sources)
+        scanner = Scanner(module, package, sources, source_paths[module])
         scanner.visit(ast.parse(source, filename=module))
         imports.extend(scanner.imports)
         unresolved.extend(scanner.unresolved)
-    return imports, set(unresolved), set(sources)
+        unresolved_details.extend(scanner.unresolved_details)
+    class UnresolvedImports(set):
+        pass
+    unresolved_result = UnresolvedImports(unresolved)
+    unresolved_result.details = unresolved_details
+    return imports, unresolved_result, set(sources)
 
 
 def resolve_reexport(edge, imports, known):
@@ -199,29 +213,39 @@ def audit(root):
     cycles = cyclic_components(pairs)
     cyclic_pairs = {(a, b) for group in cycles for a in group for b in group if a != b}
     violations = set()
+    details = {}
+
+    def violation(rule_id, edge, target):
+        value = f"{rule_id}|{edge.source}|{target}"
+        violations.add(value)
+        details[value] = {"rule_id": rule_id, "path": edge.path, "line": edge.line,
+                          "source_module": edge.source, "target": target}
+
     for edge in runtime:
         source, target = component(edge.source), component(edge.target)
         internal = edge.target.startswith("agentflow.")
         resolved = resolve_reexport(edge, imports, known)
         if internal and (source, target) in cyclic_pairs:
-            violations.add(f"package-cycle|{edge.source}|{edge.target}")
+            violation("package-cycle", edge, edge.target)
         if source not in ADVANCED and target in ADVANCED:
-            violations.add(f"local-to-advanced|{edge.source}|{edge.target}")
+            violation("local-to-advanced", edge, edge.target)
         if source not in ADVANCED and edge.target.split(".")[0] == "cryptography":
-            violations.add(f"local-crypto|{edge.source}|{edge.target}")
+            violation("local-crypto", edge, edge.target)
         if source in {"core", "apl"} and resolved in NATIVE:
-            violations.add(f"concrete-agent|{edge.source}|{resolved}")
+            violation("concrete-agent", edge, resolved)
         if source == "core" and component(resolved) == "state" and resolved not in PURE:
-            violations.add(f"concrete-state|{edge.source}|{resolved}")
+            violation("concrete-state", edge, resolved)
         if source in {"core", "apl"} and edge.target == "agentflow.agents" and not edge.symbol:
-            violations.add(f"agent-facade-import|{edge.source}|{edge.target}")
+            violation("agent-facade-import", edge, edge.target)
         if (source in {"core", "apl"} or edge.source in PURE) and edge.symbol == "*":
-            violations.add(f"wildcard-import|{edge.source}|{edge.target}")
+            violation("wildcard-import", edge, edge.target)
         if edge.source in PURE and internal and resolved not in PURE:
-            violations.add(f"contract-to-implementation|{edge.source}|{resolved}")
+            violation("contract-to-implementation", edge, resolved)
         if edge.source in PURE and edge.target.split(".")[0] in {"sqlite3", "subprocess", "cryptography"}:
-            violations.add(f"contract-io|{edge.source}|{edge.target}")
+            violation("contract-io", edge, edge.target)
     return {"violations": sorted(violations), "unresolved_dynamic_imports": sorted(unresolved),
+            "violation_details": [details[item] for item in sorted(violations)],
+            "unresolved_dynamic_import_details": getattr(unresolved, "details", []),
             "cycles": [list(group) for group in cycles], "edges": [list(pair) for pair in sorted(pairs)],
             "runtime_imports": len(runtime), "type_imports": len(imports) - len(runtime),
             "deferred_runtime_imports": sum(edge.deferred for edge in runtime), "modules": len(known)}
@@ -232,7 +256,19 @@ def baseline_difference(report, baseline):
     for key in ("violations", "unresolved_dynamic_imports"):
         current, allowed = set(report[key]), set(baseline[key])
         if current - allowed:
-            messages.append(f"New {key}: " + ", ".join(sorted(current - allowed)))
+            locations = {}
+            if key == "violations":
+                locations = {item["rule_id"] + "|" + item["source_module"] + "|" + item["target"]:
+                             f"{item['path']}:{item['line']}"
+                             for item in report.get("violation_details", ())}
+            else:
+                locations = {f"{item['module']}: {item['expression']}":
+                             f"{item['path']}:{item['line']}"
+                             for item in report.get("unresolved_dynamic_import_details", ())}
+            introduced = sorted(current - allowed)
+            rendered = [f"{item} ({locations[item]})" if item in locations else item
+                        for item in introduced]
+            messages.append(f"New {key}: " + ", ".join(rendered))
         if allowed - current:
             messages.append(f"Remove stale baseline {key}: " + ", ".join(sorted(allowed - current)))
     return messages

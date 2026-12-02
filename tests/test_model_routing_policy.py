@@ -19,13 +19,20 @@ authorization_required = true
 '''
 
 
-def test_policy_is_versioned_digestable_and_never_executable_in_phase6():
+def test_policy_is_versioned_digestable_and_never_self_authorizes_execution():
     policy = parse_model_routing_policy_toml(VALID)
     assert policy.max_attempts == 3
     assert policy.executable is False
     assert policy.policy_digest.startswith("sha256:")
     assert policy.snapshot() == policy.snapshot()
     assert not hasattr(policy, "evaluate")
+
+
+def test_policy_parser_preserves_explicit_executor_allowlist():
+    policy = parse_model_routing_policy_toml(VALID.replace(
+        'authorization_required = true',
+        'authorization_required = true\nauthorized_alternatives = [["google-antigravity", "gemini-4-carbon-high"]]'))
+    assert policy.authorized_alternatives == (("google-antigravity", "gemini-4-carbon-high"),)
 
 
 @pytest.mark.parametrize("change", [

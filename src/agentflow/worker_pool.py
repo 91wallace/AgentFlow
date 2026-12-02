@@ -424,11 +424,24 @@ class WorkerPool:
                     threading.Event().wait(0.02)
                     continue
                 self.mark_running(task["task_id"], worker_id)
+                stop_heartbeat = threading.Event()
+                def _heartbeat() -> None:
+                    while not stop_heartbeat.wait(5):
+                        try:
+                            self.heartbeat_worker(worker_id)
+                        except sqlite3.Error:
+                            # The next tick retries; task execution must not depend on monitoring.
+                            pass
+                heartbeat_thread = threading.Thread(target=_heartbeat, daemon=True)
+                heartbeat_thread.start()
                 try:
                     res = executor_fn(task, worker_id)
                     self.complete_task(task["task_id"], worker_id, res)
                 except Exception as exc:
                     self.fail_task(task["task_id"], worker_id, str(exc))
+                finally:
+                    stop_heartbeat.set()
+                    heartbeat_thread.join(timeout=0.2)
 
         with ThreadPoolExecutor(max_workers=self.max_concurrent_workers) as pool:
             futures = [pool.submit(_worker_loop, w) for w in workers]

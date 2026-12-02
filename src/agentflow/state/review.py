@@ -77,12 +77,23 @@ class ReviewJournal:
     def owned_paths(self, cycle_id, current):
         owned = set()
         with ReviewStore(self.path) as store:
-            rows = store.db.execute("SELECT s.operation_id FROM review_sessions s JOIN apl_authorized_run_tasks t "
-                "ON t.operation_id=s.operation_id WHERE s.cycle_id=? AND t.status='completed'", (cycle_id,)).fetchall()
-            for operation_id, in rows:
+            rows = store.db.execute("SELECT s.operation_id,t.status FROM review_sessions s JOIN apl_authorized_run_tasks t "
+                "ON t.operation_id=s.operation_id WHERE s.cycle_id=? AND t.status IN ('completed','failed')", (cycle_id,)).fetchall()
+            for operation_id, task_status in rows:
                 session = store.load(operation_id)
-                if not session["events"] or session["events"][-1]["state"] != "APPROVED":
+                if not session["events"]:
                     continue
+                final = next((event["payload"] for event in session["events"]
+                              if event["key"] == "final"), None)
+                if not final or final.get("state") not in ({"APPROVED"} if task_status == "completed" else {"FAILED"}):
+                    continue
+                if task_status == "failed":
+                    analyses = [event["payload"] for event in session["events"]
+                                if event["key"].startswith("analysis-")]
+                    if (final.get("gate_quality") != "FAIL" or not analyses
+                            or analyses[-1].get("response", {}).get("state") != "APPROVED"
+                            or any(event["key"] == "publication" for event in session["events"])):
+                        continue
                 snapshot = next((event["payload"] for event in reversed(session["events"]) if event["key"].startswith("snapshot-")), None)
                 if not snapshot or any(snapshot["snapshot"][key] != current[key] for key in ("head", "head_ref", "root_identity")):
                     continue

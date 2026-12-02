@@ -67,6 +67,20 @@ def test_prepare_uses_documented_headless_protocol_and_manual_model_without_over
     assert "native-sandbox-config-unmodified" in spec.capabilities
 
 
+def test_isolated_review_attests_fresh_session_without_claiming_write_sandbox(tmp_path):
+    subject = adapter(tmp_path)
+    base = make_request(tmp_path)
+    review = ExecutionRequest(base.project_id, base.task_id, base.definition_revision,
+        base.definition_digest, base.operation_id, base.workspace, base.instruction,
+        base.policy, model_selection=base.model_selection, session_mode="isolated_review")
+    spec = subject.prepare(review)
+    assert "fresh-ephemeral-session" in spec.capabilities
+    assert "resume-not-used" in spec.capabilities
+    assert "native-plan-mode" in spec.capabilities
+    assert spec.effective_sandbox == "unknown"
+    assert "--sandbox" not in spec.arguments
+
+
 @pytest.mark.parametrize("runner", [
     fake_runner(version="agy v1.1.9"),
     fake_runner(help_text="--model only"),

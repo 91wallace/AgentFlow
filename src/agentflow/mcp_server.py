@@ -18,6 +18,11 @@ def _tools():
         {"name": "agentflow_status", "description": "Read worker and APL state",
          "inputSchema": {"type": "object", "properties": {"operation_id": {"type": "string"}}}},
         {"name": "agentflow_agents", "description": "Discover installed local agent CLIs", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "agentflow_capabilities", "description": "List declared and discovered AgentFlow capabilities", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "graph_search", "description": "Search symbols and files in the optional local Code Context Graph", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}},
+        {"name": "graph_context", "description": "Retrieve symbol references and relations from the optional CCG", "inputSchema": {"type": "object", "properties": {"node_ref": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["node_ref"]}},
+        {"name": "graph_impact", "description": "Read confirmed one-hop impact from the optional CCG", "inputSchema": {"type": "object", "properties": {"node_ref": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["node_ref"]}},
+        {"name": "graph_status", "description": "Read optional CCG index status", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "agentflow_configure", "description": "Persist role choices for a new objective", "inputSchema": {"type": "object", "properties": {"objective": {"type": "string"}, "operation_id": {"type": "string"}, "orchestrator_agent": {"type": "string"}, "executor_agent": {"type": "string"}, "reviewer_agent": {"type": "string"}}, "required": ["objective", "operation_id", "orchestrator_agent", "executor_agent"]}},
         {"name": "agentflow_tasks", "description": "Read persisted APL tasks", "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]}},
         {"name": "agentflow_pause", "description": "Pause at an APL task boundary", "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]}},
@@ -29,6 +34,9 @@ def _tools():
         {"name": "agentflow_metrics", "description": "Read APL execution counters", "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]}},
         {"name": "agentflow_context", "description": "Read run, cycle, and review context", "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]}},
         {"name": "agentflow_events", "description": "Read incremental live execution events", "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string"}, "since_seq": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["run_id"]}},
+        {"name": "agentflow_checklist", "description": "Read the persisted Live Execution Checklist projection", "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string"}, "since_seq": {"type": "integer"}, "since_apl_event_id": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["run_id"]}},
+        {"name": "agentflow_observation", "description": "Read durable agent states and evidence-linked progress", "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string"}, "since_seq": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["run_id"]}},
+        {"name": "agentflow_agent_metrics", "description": "Read persisted run, task, agent, provider usage and duration metrics; unavailable measurements are labeled", "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]}},
         {"name": "agentflow_context_deltas", "description": "Read incremental shared context deltas", "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string"}, "project_id": {"type": "string"}, "since_version": {"type": "integer"}}, "required": ["run_id"]}},
     ]
 
@@ -43,6 +51,36 @@ def _call(root: Path, name: str, arguments: dict):
     root = root.resolve(strict=True)
     if name == "agentflow_agents":
         return {"agents": [__import__("dataclasses").asdict(item) for item in discover_agents(create_registry())]}
+    if name in {"graph_search", "graph_context", "graph_impact", "graph_status"}:
+        from .ccg_integration import CodeGraphService, CodeGraphUnavailable
+        graph = CodeGraphService(root)
+        try:
+            if name == "graph_search":
+                return graph.search(str(arguments.get("query", "")), limit=int(arguments.get("limit", 20)))
+            if name == "graph_context":
+                return graph.context(str(arguments.get("node_ref", "")), limit=int(arguments.get("limit", 50)))
+            if name == "graph_impact":
+                return graph.impact(str(arguments.get("node_ref", "")), limit=int(arguments.get("limit", 50)))
+            return graph.status()
+        except CodeGraphUnavailable:
+            if name == "graph_impact":
+                return {"available": False, "impacts": [], "reason": "ccg_core_unavailable"}
+            return {"available": False, "reason": "ccg_core_unavailable"}
+    if name == "agentflow_capabilities":
+        from dataclasses import asdict
+        from .capability_router import CapabilityRouter
+        from .global_config import load_global_config
+        from .ccg_integration import CodeGraphService
+        reports = discover_agents(create_registry())
+        config = load_global_config()
+        sources = config.execution_preferences if config else {}
+        catalog = CapabilityRouter.discover(
+            reports, skill_paths=[Path(value) for value in sources.get("skill_paths", [])],
+            mcp_servers=sources.get("mcp_servers", []),
+            mcp_commands={name: tuple(parts) for name, parts in sources.get("mcp_commands", {}).items()},
+            external_tools=sources.get("external_tools", []),
+            additional_capabilities=CodeGraphService(root).capabilities())
+        return {"capabilities": [asdict(item) for item in catalog.refresh().catalog()]}
     if name == "agentflow_start" or name == "agentflow_configure":
         operation = arguments.get("operation_id")
         objective = arguments.get("objective")
@@ -77,15 +115,21 @@ def _call(root: Path, name: str, arguments: dict):
     if name.startswith("agentflow_review") or name == "agentflow_review":
         return inspect_review(root / ".agentflow" / "state.sqlite3", arguments.get("operation_id", ""))
     path = root / ".agentflow" / "state.sqlite3"
-    if name == "agentflow_events":
-        from .communication_optimizer import CommunicationOptimizer
+    if name in {"agentflow_events", "agentflow_observation", "agentflow_agent_metrics", "agentflow_checklist"}:
         from .observability import LiveEventBus
         since_seq = int(arguments.get("since_seq", 0))
         limit = int(arguments.get("limit", 100))
         bus = LiveEventBus(path)
-        raw = bus.fetch_events(run_id, since_seq=since_seq, limit=limit)
-        optimized = CommunicationOptimizer().optimize_messages(raw)
-        return {"run_id": run_id, "events": optimized}
+        if name == "agentflow_checklist":
+            return bus.checklist(run_id, since_seq=since_seq,
+                                 since_apl_event_id=int(arguments.get("since_apl_event_id", 0)),
+                                 limit=limit)
+        if name == "agentflow_agent_metrics":
+            return bus.metrics(run_id)
+        if name == "agentflow_observation":
+            return {**bus.state(run_id), **bus.narrative(run_id, since_seq=since_seq, limit=limit),
+                    "correlations": bus.correlations(run_id)}
+        return bus.fetch_page(run_id, since_seq=since_seq, limit=limit)
     if name == "agentflow_context_deltas":
         from .shared_context import SharedContextRegistry
         project_id = str(arguments.get("project_id") or root)
@@ -104,23 +148,6 @@ def _call(root: Path, name: str, arguments: dict):
         roles = roles_for_cycle(path, state["cycle_id"])
         return {"run_id": run_id, "cycle_id": state["cycle_id"], "roles": roles[1].to_mapping() if roles else None,
                 "plan": json.loads(state["plan_json"]), "events": state["events"][-50:]}
-    if name == "agentflow_events":
-        from .communication_optimizer import CommunicationOptimizer
-        from .observability import LiveEventBus
-        run_id = arguments["run_id"]
-        since_seq = int(arguments.get("since_seq", 0))
-        limit = int(arguments.get("limit", 100))
-        bus = LiveEventBus(root / ".agentflow" / "state.sqlite3")
-        raw = bus.fetch_events(run_id, since_seq=since_seq, limit=limit)
-        optimized = CommunicationOptimizer().optimize_messages(raw)
-        return {"run_id": run_id, "events": optimized}
-    if name == "agentflow_context_deltas":
-        from .shared_context import SharedContextRegistry
-        run_id = arguments["run_id"]
-        project_id = str(arguments.get("project_id") or root)
-        since_version = int(arguments.get("since_version", 0))
-        registry = SharedContextRegistry(root / ".agentflow" / "state.sqlite3", project_id, run_id)
-        return {"run_id": run_id, "deltas": registry.get_deltas(since_version=since_version)}
     raise ValueError("unknown AgentFlow MCP tool: " + name)
 
 

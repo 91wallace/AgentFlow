@@ -22,7 +22,12 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 agentflow = ["integrations/codex_skill/SKILL.md"]
+"agentflow.ccg_core" = ["ccg.schema.json", "LICENSE-APACHE-2.0", "migrations/sqlite/*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+  "focused_vertical_slice: focused synthetic coverage for the local init/plan/start and Plan Builder consent flow",
+  "gateway_contract: synthetic contract coverage for the planned inference gateway; does not certify a real provider",
+]

@@ -15,6 +15,11 @@ from .claude_code import ClaudeCodeAdapter
 from .opencode import OpenCodeAdapter
 from .hermes import HermesAdapter
 from .routing import TaskClassification, RoutingDecision, classify_task, evaluate_routing
+from .gateway import (AuthenticationError, ConfigurationError, EventKind, InferenceCancelled,
+                      InferenceError, InferenceEvent, InferenceMessage, InferenceOutcomeUnknown,
+                      InferenceProvider, InferenceRequest, InferenceResult, InferenceTimeout,
+                      OpenAICompatibleProvider, ProviderProtocolError, ProviderUnavailableError,
+                      RateLimitError, StopReason, StreamTruncated, TokenUsage, ToolProposal)
 
 __all__ = ["AgentAdapter", "AgentResult", "Cancellation", "ExecutionError", "ExecutionPolicy",
            "ExecutionRequest", "ProcessIdentity", "ProcessResult", "ProcessRuntime", "ProcessSpec", "StartedCallback",
@@ -31,3 +36,8 @@ __all__ += ["ClaudeCodeAdapter"]
 __all__ += ["OpenCodeAdapter"]
 __all__ += ["HermesAdapter"]
 __all__ += ["TaskClassification", "RoutingDecision", "classify_task", "evaluate_routing"]
+__all__ += ["AuthenticationError", "ConfigurationError", "EventKind", "InferenceCancelled",
+            "InferenceError", "InferenceEvent", "InferenceMessage", "InferenceOutcomeUnknown",
+            "InferenceProvider", "InferenceRequest", "InferenceResult", "InferenceTimeout",
+            "OpenAICompatibleProvider", "ProviderProtocolError", "ProviderUnavailableError",
+            "RateLimitError", "StopReason", "StreamTruncated", "TokenUsage", "ToolProposal"]

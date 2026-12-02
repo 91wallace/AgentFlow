@@ -78,6 +78,7 @@ class ClaudeCodeAdapter:
             (), self.adapter_id, version, "unknown", "no-interactive-prompts",
             ("headless", "stream-json", "manual-model" if selection else "native-default-model", "model-reported-in-init",
              "permission-prompts-denied", "native-sandbox-config-unmodified",
+             "no-session-persistence", "resume-not-used",
              "provider-anthropic-auth-confirmed" if selection else "native-default-provider"), self.api_version,
             "anthropic" if selection else "", selection.model_id if selection else "")
 

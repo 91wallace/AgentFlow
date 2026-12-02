@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Callable
 from uuid import uuid4
+from agentflow.process_errors import SpawnFailure
 
 from agentflow.agents import (Cancellation, ExecutionPolicy, ProcessIdentity,
                              ProcessResult, ProcessSpec, StartedCallback)
@@ -19,10 +20,6 @@ from agentflow.agents import (Cancellation, ExecutionPolicy, ProcessIdentity,
 
 _KEY_VALUE = re.compile(r'(?i)((?:api[_-]?key|token|password|authorization)["\']?\s*[:=]\s*["\']?)([^"\'\s,}]+)')
 _TOKEN = re.compile(r'(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{10,}')
-
-
-class SpawnFailure(OSError):
-    """The operating system confirmed that no child process was created."""
 
 
 def redact(data: bytes) -> bytes:
@@ -190,7 +187,9 @@ class LocalRuntime:
             on_started: StartedCallback, cancel: Cancellation,
             before_spawn: Callable[[], None] | None = None) -> ProcessResult:
         if not spec.cwd.is_dir() or not spec.executable.is_file():
-            raise SpawnFailure("executável ou diretório de trabalho inexistente")
+            return ProcessResult("process_failed", None, self.log_directory / "missing.stdout",
+                                 self.log_directory / "missing.stderr", "", "", 0, 0,
+                                 "preflight_executable_or_cwd_missing", (), False)
         if not attempt_id.isascii() or not attempt_id.replace("-", "").isalnum():
             raise ValueError("attempt_id inválido para caminho de log")
         directory = self.log_directory / attempt_id
@@ -263,7 +262,7 @@ class LocalRuntime:
         stdin_failed = threading.Event()
         timeout_reason = "timed_out"
         try:
-            inherited = ("PATH", "HOME", "USERPROFILE", "CODEX_HOME", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA")
+            inherited = ("PATH", "HOME", "USERPROFILE", "CODEX_HOME", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA")
             env = {key: os.environ[key] for key in inherited if key in os.environ}
             env.update(dict(spec.environment))
             # This is the final controlled point before CreateProcess/Popen.
@@ -367,7 +366,7 @@ class LocalRuntime:
                                    reason, (("adapter_id", spec.adapter_name),
                                             ("adapter_api_version", spec.adapter_api_version),
                                             ("provider_id", spec.provider_id),
-                                            ("model_id", spec.model_id)))
+                                            ("model_id", spec.model_id)), True)
             metadata = {"attempt_id": attempt_id, "status": result.status, "exit_code": result.exit_code,
                         "reason": result.reason, "stdout_digest": result.stdout_digest,
                         "stderr_digest": result.stderr_digest, "stdout_bytes": result.stdout_bytes,

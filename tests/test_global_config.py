@@ -38,22 +38,19 @@ def test_global_config_path_windows_and_linux(monkeypatch, tmp_path):
         assert global_config_path() == tmp_path / ".xdg" / "agentflow" / "config.toml"
 
 
-def test_first_init_creates_global_config_and_reuses_in_second_repo(monkeypatch, tmp_path):
+def test_init_is_project_only_and_does_not_create_global_config(monkeypatch, tmp_path):
     cfg_file = tmp_path / "global" / "config.toml"
     monkeypatch.setenv("AGENTFLOW_GLOBAL_CONFIG", str(cfg_file))
 
     repo1 = _git_repo(tmp_path / "repo1")
     assert main(["init", "--path", str(repo1), "--non-interactive", "--agent", "gemini"]) == 0
-    assert cfg_file.is_file()
-    loaded = load_global_config()
-    assert loaded is not None
-    assert loaded.orchestrator.agent == "gemini"
+    assert not cfg_file.exists()
     assert load_config(repo1 / ".agentflow" / "config.toml").effective_agent == "gemini"
 
     # Second repo reuses global config automatically
     repo2 = _git_repo(tmp_path / "repo2")
     assert main(["init", "--path", str(repo2), "--non-interactive"]) == 0
-    assert load_config(repo2 / ".agentflow" / "config.toml").effective_agent == "gemini"
+    assert load_config(repo2 / ".agentflow" / "config.toml").effective_agent == "codex"
 
 
 def test_config_set_check_show_reset_and_propagation(monkeypatch, tmp_path, capsys):
@@ -88,10 +85,10 @@ def test_config_set_check_show_reset_and_propagation(monkeypatch, tmp_path, caps
     # Existing repo1 is preserved
     assert load_config(repo1 / ".agentflow" / "config.toml").effective_agent == "codex"
 
-    # New repo2 gets the updated orchestrator
+    # Init does not copy global preferences into project setup.
     repo2 = _git_repo(tmp_path / "repo2")
     assert main(["init", "--path", str(repo2), "--non-interactive"]) == 0
-    assert load_config(repo2 / ".agentflow" / "config.toml").effective_agent == "antigravity"
+    assert load_config(repo2 / ".agentflow" / "config.toml").effective_agent == "codex"
 
     # Check & Reset
     capsys.readouterr()
@@ -196,3 +193,33 @@ def test_start_applies_global_config_and_preserves_active_run(tmp_path, monkeypa
     assert rc2 == 2
     assert "role_configuration_immutable" in capsys.readouterr().err
 
+
+
+def test_global_config_roles_section_roundtrip_and_validation(tmp_path):
+    from agentflow.global_config import (
+        GlobalConfig,
+        GlobalConfigError,
+        load_global_config,
+        parse_role_spec,
+        save_global_config,
+    )
+    import pytest
+
+    cfg_path = tmp_path / "config.toml"
+    cfg = GlobalConfig(
+        roles={
+            "orchestrator": "codex:openai/gpt-5",
+            "executor": "antigravity:google/gemini-2.5-pro",
+            "reviewer": "same",
+            "authorized_alternatives": ["google/gemini-2.5-pro"],
+        }
+    )
+    save_global_config(cfg, cfg_path)
+    loaded = load_global_config(cfg_path)
+    assert loaded is not None
+    assert loaded.roles["orchestrator"] == "codex:openai/gpt-5"
+    assert loaded.roles["authorized_alternatives"] == ["google/gemini-2.5-pro"]
+    assert parse_role_spec("codex:openai/gpt-5") == {"agent": "codex", "provider": "openai", "model": "gpt-5"}
+
+    with pytest.raises(GlobalConfigError):
+        GlobalConfig(roles={"orchestrator": "unknown_agent"}).validate()

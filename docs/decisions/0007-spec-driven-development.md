@@ -80,4 +80,4 @@ Não há transação atômica entre TOML, SQLite e Git; digest/snapshot e reconc
 - [ADR 0004 — recuperação e Git](0004-phase-4-recovery-git.md)
 - [ADR 0005 — validação independente e evidências](0005-phase-5-validation-delivery.md)
 - [ADR 0006 — adapters e seleção de modelos](0006-agent-ecosystem.md)
-- [Plano executivo da Fase 7](../implementation-plan.md#fase-7--intelligent-model-routing-planejada-não-implementada)
+- [Plano executivo histórico da Fase 7](../implementation-plan-history.md#fase-7--intelligent-model-routing-implementação-local-parcial-aprovação-real-bloqueada)

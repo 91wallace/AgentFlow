@@ -7,10 +7,19 @@ from pathlib import PurePosixPath
 
 def build_packet(before, after, changes, job, *, max_files=12, requested=()):
     changed = {item["path"] for item in changes}
-    selected = set(changed) | set(requested)
     files = after["files"]
-    if any(path not in files or files[path] is None or files[path]["text"] is None for path in requested):
-        raise ValueError("review_context_unavailable")
+    before_files = before.get("files", {})
+    unavailable_requested = []
+    available_requested = set()
+    for path in sorted(set(requested)):
+        if path not in files:
+            reason = "deleted" if path in before_files else "not_found"
+            unavailable_requested.append({"path": path, "reason": reason})
+        elif files[path] is None or files[path]["text"] is None:
+            raise ValueError("review_context_unavailable")
+        else:
+            available_requested.add(path)
+    selected = set(changed) | available_requested
     related = set()
     symbols = {}
     for change in changes:
@@ -56,4 +65,5 @@ def build_packet(before, after, changes, job, *, max_files=12, requested=()):
             "task": {"id": job.job_id, "instruction": job.instruction, "scope": list(job.required_scope),
                      "acceptance_criteria": list(job.acceptance_criteria)},
             "changes": changes, "context": context, "changed_symbols": symbols,
+            "unavailable_requested": unavailable_requested,
             "available_paths": sorted(path for path, value in files.items() if value and value["text"] is not None)}

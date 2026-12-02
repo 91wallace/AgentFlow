@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -48,8 +49,273 @@ def test_worker_schema_uses_dedicated_active_run_id_column(tmp_path):
     assert "state_db" in cols
 
 
+def test_worker_rejects_second_process_even_with_same_worker_id(tmp_path):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    workspace_id = worker._identity(root)
+    worker._record_worker(root, workspace_id, "af-worker-single", os.getpid(), worker._worker_marker())
+    with pytest.raises(worker.WorkerError, match="worker_already_running"):
+        worker._record_worker(root, workspace_id, "af-worker-single", 99_999_999, "")
+
+
+def test_cli_diagnostic_extracts_only_safe_error_code():
+    diagnostic = worker._safe_cli_diagnostic("", "Erro: local_execution_contract_expired at secret-token=abc\n")
+    assert diagnostic == {"error_code": "local_execution_contract_expired"}
+
+
 def test_worker_inspect_returns_none_when_uninitialized(tmp_path):
     assert worker.inspect(tmp_path / "missing") is None
+
+
+def test_supervisor_detects_ready_command_without_dispatch(tmp_path):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    workspace_id = worker._identity(root)
+    old = "2020-01-01T00:00:00+00:00"
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "worker-1", str(db_path), None, str(root), workspace_id,
+                    99999999, "dead", old, old, old))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+                   "VALUES(?,?,?,?,?,?)", (workspace_id, "cmd-1", "start", "{}", "queued", old))
+    report = worker.supervisor_status(root)
+    assert report["state"] == "attention_required"
+    assert {item["kind"] for item in report["diagnoses"]} == {
+        "worker_process_missing", "command_ready_without_dispatch"}
+
+
+def test_supervisor_does_not_call_a_slow_live_worker_stuck(tmp_path):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    workspace_id = worker._identity(root)
+    marker = worker._pid_marker(os.getpid())
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "worker-live", str(db_path), "run-live", str(root), workspace_id,
+                    os.getpid(), marker, now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+                   ("run-live", workspace_id, "digest", "running", now, now))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+                   "VALUES(?,?,?,?,?,?)", (workspace_id, "cmd-live", "start", "{}", "running", now))
+    report = worker.supervisor_status(root)
+    assert report["state"] == "healthy"
+    assert report["diagnoses"] == []
+
+
+def test_supervisor_reconciles_live_apl_run_before_reporting_stale_queue(tmp_path):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    from agentflow.apl.persistence import SQLiteCycleStore
+    SQLiteCycleStore(db_path)
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    operation_id = "op-inflight-start"
+    run_id = "apl-run-inflight-start"
+    contract_id = "contract-inflight-start"
+    marker = worker._pid_marker(os.getpid())
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO apl_cycles VALUES(?,?,?,?)",
+                   ("cycle-inflight", 1, 1, "{}"))
+        db.execute("INSERT INTO apl_local_execution_contracts VALUES(?,?,?,?,?,?,?)",
+                   (contract_id, operation_id, "cycle-inflight", "{}", "digest",
+                    "active", now))
+        db.execute(
+            "INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,"
+            "plan_json,plan_digest,status,started_at,reason,owner_pid,owner_marker) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (run_id, "cycle-inflight", contract_id, "{}", "binding", "{}", "plan",
+             "running", now, "", os.getpid(), marker))
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "worker-inflight", str(db_path), operation_id,
+                    str(root), workspace_id, os.getpid(), marker, now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+                   (operation_id, workspace_id, "start-digest", "queued", now, now))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,result_json,created_at) "
+                   "VALUES(?,?,?,?,?,?,?)",
+                   (workspace_id, "cmd-inflight", "start",
+                    json.dumps({"operation_id": operation_id}), "queued",
+                    json.dumps({"recovery_attempts": 1}), "2020-01-01T00:00:00+00:00"))
+
+    assert worker._reconcile_active_run_mapping(root, "worker-inflight") == run_id
+    status = worker.inspect(root)
+    assert status["run"]["run_id"] == run_id
+    assert status["run"]["apl"]["status"] == "running"
+    assert status["supervisor"]["state"] == "healthy"
+    with sqlite3.connect(db_path) as db:
+        command_state, command_result = db.execute(
+            "SELECT state,result_json FROM worker_commands WHERE command_id='cmd-inflight'").fetchone()
+        managed_state = db.execute(
+            "SELECT state FROM managed_worker_runs WHERE run_id=?", (run_id,)).fetchone()[0]
+    assert command_state == "running"
+    assert json.loads(command_result)["recovery_attempts"] == 1
+    assert managed_state == "running"
+
+
+def test_supervisor_limits_are_configurable_and_validated(monkeypatch):
+    monkeypatch.setenv("AGENTFLOW_SUPERVISOR_MONITOR_SECONDS", "2")
+    monkeypatch.setenv("AGENTFLOW_SUPERVISOR_RECOVERY_ATTEMPTS", "2")
+    limits = worker.SupervisorLimits.from_environment()
+    assert limits.monitor_seconds == 2
+    assert limits.recovery_attempts == 2
+    monkeypatch.setenv("AGENTFLOW_SUPERVISOR_HEARTBEAT_SECONDS", "bad")
+    with pytest.raises(worker.WorkerError, match="worker_supervisor_limit_invalid"):
+        worker.SupervisorLimits.from_environment()
+
+
+@pytest.mark.parametrize(("delta", "expected"), [(-1, "grant_expired"), (120, "grant_expiring")])
+def test_watchdog_detects_expiring_and_expired_grants(tmp_path, monkeypatch, delta, expected):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    now = datetime.now(timezone.utc)
+    expiry = (now + timedelta(seconds=delta)).isoformat()
+    binding = {"expires_at": expiry, "executor_id": "codex", "executor_version": "1.2.3"}
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,"
+                   "plan_json,plan_digest,status,started_at,reason) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   ("watch-grant-run", "cycle", "grant", json.dumps(binding), "binding", "{}",
+                    "plan", "running", now.isoformat(), ""))
+    monkeypatch.setattr(worker, "_cli_version_drift", lambda *_: None)
+    report = worker.supervisor_status(root, run_id="watch-grant-run", now=now)
+    assert expected in {item["kind"] for item in report["diagnoses"]}
+
+
+def test_watchdog_detects_cli_version_drift_on_pinned_run(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    now = datetime.now(timezone.utc)
+    binding = {"expires_at": (now + timedelta(hours=1)).isoformat(),
+               "executor_id": "codex", "executor_version": "1.2.3"}
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,"
+                   "plan_json,plan_digest,status,started_at,reason) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   ("watch-drift-run", "cycle", "grant", json.dumps(binding), "binding", "{}",
+                    "plan", "running", now.isoformat(), ""))
+    monkeypatch.setattr(worker, "_cli_version_drift", lambda *_: "executor_version_drift")
+    report = worker.supervisor_status(root, run_id="watch-drift-run", now=now)
+    diagnosis = next(item for item in report["diagnoses"] if item["kind"] == "cli_version_drift")
+    assert diagnosis["role"] == "executor"
+    assert diagnosis["executor_id"] == "codex"
+    assert report["state"] == "blocked"
+
+
+def test_recovery_preserves_ifr_intervention_instead_of_replaying(tmp_path):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "worker-new", str(db_path), "run-blocked", str(root), workspace_id,
+                    os.getpid(), worker._pid_marker(os.getpid()), now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+                   ("run-blocked", workspace_id, "digest", "running", now, now))
+        db.execute("INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,plan_json,plan_digest,status,started_at,reason) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   ("run-blocked", "cycle-blocked", "grant-blocked", "{}", "binding", "{}", "plan",
+                    "blocked", now, "ifr_intervention_required"))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+                   "VALUES(?,?,?,?,?,?)", (workspace_id, "cmd-blocked", "resume",
+                   json.dumps({"run_id": "run-blocked", "root": str(root)}), "running", now))
+        db.execute("INSERT INTO apl_authorized_run_events(run_id,job_id,event_type,payload_json,occurred_at) "
+                   "VALUES(?,?,?,?,?)", ("run-blocked", "plan-command", "ifr.escalated",
+                   json.dumps({"decision": {"reason_code": "evaluation_inconclusive_requires_evidence"},
+                               "diagnosis": {"failure_code": "evidence_evaluation_inconclusive",
+                                             "effect_state": "effects_possible"}}), now))
+    worker._recover_interrupted_commands(root, "worker-new")
+    with sqlite3.connect(db_path) as db:
+        state, result = db.execute("SELECT state,result_json FROM worker_commands WHERE command_id='cmd-blocked'").fetchone()
+    assert state == "failed"
+    assert json.loads(result)["reason"] == "ifr_intervention_required_preserved"
+    report = worker.supervisor_status(root, run_id="run-blocked")
+    finding = next(item for item in report["diagnoses"]
+                   if item["kind"] == "ifr_intervention_required")
+    assert finding["job_id"] == "plan-command"
+    assert finding["reason_code"] == "evaluation_inconclusive_requires_evidence"
+    assert finding["effect_state"] == "effects_possible"
+
+
+def test_recovery_does_not_interrupt_a_live_inference(tmp_path):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "worker-new", str(db_path), "run-live", str(root), workspace_id,
+                    os.getpid(), worker._pid_marker(os.getpid()), now, now, now))
+        db.execute("INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,plan_json,plan_digest,status,started_at,reason,owner_pid,owner_marker) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   ("run-live", "cycle-live", "grant-live", "{}", "binding", "{}", "plan",
+                    "running", now, "", os.getpid(), worker._pid_marker(os.getpid())))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+                   "VALUES(?,?,?,?,?,?)", (workspace_id, "cmd-resume", "resume",
+                   json.dumps({"run_id": "run-live", "root": str(root)}), "running", now))
+    worker._recover_interrupted_commands(root, "worker-new")
+    with sqlite3.connect(db_path) as db:
+        state = db.execute("SELECT state FROM worker_commands WHERE command_id='cmd-resume'").fetchone()[0]
+    assert state == "running"
+
+
+def test_recovery_requeues_idempotent_cancel(tmp_path):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "worker-new", str(db_path), "run-cancel", str(root), workspace_id,
+                    os.getpid(), worker._pid_marker(os.getpid()), now, now, now))
+        db.execute("INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,plan_json,plan_digest,status,started_at,reason) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   ("run-cancel", "cycle-cancel", "grant-cancel", "{}", "binding", "{}", "plan",
+                    "running", now, ""))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+                   "VALUES(?,?,?,?,?,?)", (workspace_id, "cmd-cancel", "cancel",
+                   json.dumps({"run_id": "run-cancel", "root": str(root)}), "running", now))
+    worker._recover_interrupted_commands(root, "worker-new")
+    with sqlite3.connect(db_path) as db:
+        state, result = db.execute("SELECT state,result_json FROM worker_commands WHERE command_id='cmd-cancel'").fetchone()
+    assert state == "queued"
+    assert json.loads(result)["recovery_attempts"] == 1
+
+
+def test_recovery_stops_after_attempt_limit(tmp_path):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "worker-new", str(db_path), "run-cancel", str(root), workspace_id,
+                    os.getpid(), worker._pid_marker(os.getpid()), now, now, now))
+        db.execute("INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,plan_json,plan_digest,status,started_at,reason) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   ("run-cancel", "cycle-cancel", "grant-cancel", "{}", "binding", "{}", "plan",
+                    "running", now, ""))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,result_json,created_at) "
+                   "VALUES(?,?,?,?,?,?,?)", (workspace_id, "cmd-cancel", "cancel",
+                   json.dumps({"run_id": "run-cancel", "root": str(root)}), "running",
+                   json.dumps({"recovery_attempts": 3}), now))
+    worker._recover_interrupted_commands(root, "worker-new")
+    with sqlite3.connect(db_path) as db:
+        state, result = db.execute("SELECT state,result_json FROM worker_commands WHERE command_id='cmd-cancel'").fetchone()
+    assert state == "failed"
+    assert json.loads(result)["reason"] == "recovery_attempt_limit_exhausted"
 
 
 def test_worker_launch_idempotency_and_survives_client_exit(tmp_path):
@@ -82,6 +348,201 @@ def test_worker_launch_idempotency_and_survives_client_exit(tmp_path):
         subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
     else:
         os.kill(pid, 9)
+
+
+def test_worker_launch_initializes_operational_state_on_fresh_workspace(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agentflow.runtime.local import LocalRuntime
+
+    root = tmp_path / "fresh-repo"
+    root.mkdir()
+    (root / ".agentflow").mkdir()
+    operation_id = "first-managed-operation"
+    spawn_options = {}
+
+    def start_worker(command, **_options):
+        spawn_options.update(_options)
+        worker_id = command[-1]
+        worker._record_worker(root, worker._identity(root), worker_id,
+                              os.getpid(), worker._pid_marker(os.getpid()))
+        return SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", start_worker)
+    monkeypatch.setattr(worker, "_pid_alive", lambda *_args: True)
+
+    result = worker.launch(
+        root,
+        ["run", "first request", "--path", str(root), "--operation-id", operation_id],
+        operation_id=operation_id,
+    )
+
+    db_path = root / ".agentflow" / "state.sqlite3"
+    assert db_path.is_file()
+    assert result["state"] == "queued"
+    if os.name == "nt":
+        expected = (worker.subprocess.DETACHED_PROCESS
+                    | worker.subprocess.CREATE_NEW_PROCESS_GROUP
+                    | worker.subprocess.CREATE_BREAKAWAY_FROM_JOB)
+        assert spawn_options["creationflags"] & expected == expected
+    with sqlite3.connect(db_path) as db:
+        state = db.execute(
+            "SELECT state FROM managed_worker_runs WHERE run_id=?", (operation_id,)
+        ).fetchone()[0]
+    assert state == "queued"
+
+
+def test_managed_resume_launch_deduplicates_queued_start_command(tmp_path, monkeypatch):
+    root = tmp_path / "resume-repo"
+    db_path = _init_workspace(root)
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "resume-worker", str(db_path), "run-resume", str(root),
+                    workspace_id, os.getpid(), worker._pid_marker(os.getpid()), now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+                   ("run-resume", workspace_id, "stable-digest", "blocked", now, now))
+    argv = ["apl", "run-resume", "--path", str(root), "--run-id", "run-resume"]
+    first = worker.launch(root, argv, operation_id="run-resume")
+    second = worker.launch(root, argv, operation_id="run-resume")
+    assert first["state"] == "queued"
+    assert second["reused"] is True
+    with sqlite3.connect(db_path) as db:
+        commands = db.execute(
+            "SELECT COUNT(*) FROM worker_commands WHERE kind='start' AND state='queued'"
+        ).fetchone()[0]
+    assert commands == 1
+
+
+def test_managed_resume_adopts_integrity_checked_apl_run_without_worker_mapping(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from test_apl_authorized_execution import _grant, _snapshot
+    from agentflow.apl.authorized_execution import SQLiteAuthorizedExecutionStore
+
+    root = tmp_path / "legacy-apl-repo"
+    db_path = _init_workspace(root)
+    workspace_id = worker._identity(root)
+    snapshot = _snapshot()
+    grant = replace(_grant(snapshot), workspace_id=workspace_id,
+                    workspace_path=str(root.resolve()),
+                    workspace_identity_digest="sha256:" + "e" * 64)
+    run_id = SQLiteAuthorizedExecutionStore(str(db_path)).create(
+        cycle_id=snapshot.cycle_id, grant=grant, snapshot=snapshot)
+    from agentflow.runtime.local import LocalRuntime  # load annotations before stubbing Popen
+
+    def start_worker(command, **_options):
+        worker_id = command[-1]
+        worker._record_worker(root, workspace_id, worker_id, os.getpid(),
+                              worker._pid_marker(os.getpid()))
+        return SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", start_worker)
+    result = worker.launch(root, ["apl", "run-resume", "--path", str(root),
+                                  "--run-id", run_id], operation_id=run_id)
+    assert result["run_id"] == run_id
+    with sqlite3.connect(db_path) as db:
+        mapped = db.execute("SELECT start_digest,state FROM managed_worker_runs WHERE run_id=?",
+                            (run_id,)).fetchone()
+        command = db.execute("SELECT state,payload_json FROM worker_commands WHERE kind='start'").fetchone()
+    expected_digest = SQLiteAuthorizedExecutionStore(str(db_path), initialize=False).load(run_id)["binding_digest"]
+    assert mapped == (expected_digest, "queued")
+    assert command[0] == "queued"
+    assert json.loads(command[1])["operation_id"] == run_id
+
+
+def test_managed_start_initializes_apl_schema_before_contract_lookup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    root = tmp_path / "fresh-repo"
+    state_dir = root / ".agentflow"
+    state_dir.mkdir(parents=True)
+    db_path = state_dir / "state.sqlite3"
+    _init_workspace(root)
+    operation_id = "first-start-operation"
+    request = {
+        "root": str(root),
+        "operation_id": operation_id,
+        "argv": ["run", "first request", "--operation-id", operation_id],
+        "workspace_id": worker._identity(root),
+        "start_digest": "stable-start-digest",
+    }
+    command_id = "start-command"
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (request["workspace_id"], command_id, "start", json.dumps(request), "running", worker._now()),
+        )
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *_args, **_kwargs: SimpleNamespace(wait=lambda: 2))
+
+    worker._run_managed_command(db_path, command_id, "start", request)
+
+    with sqlite3.connect(db_path) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        state = db.execute("SELECT state FROM worker_commands WHERE command_id=?", (command_id,)).fetchone()[0]
+    assert {"apl_authorized_runs", "apl_local_execution_contracts"} <= tables
+    assert state == "completed"
+
+
+def _pause_fixture(root: Path, run_id: str, status: str, task_status: str) -> Path:
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,"
+            "plan_json,plan_digest,status,started_at,reason) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (run_id, "cycle-" + run_id, "grant-" + run_id, "{}", "binding", "{}", "plan",
+             status, now, ""),
+        )
+        db.execute(
+            "INSERT INTO apl_authorized_run_tasks(run_id,job_id,status,operation_id,updated_at) "
+            "VALUES(?,?,?,?,?)", (run_id, "task", task_status, "op-" + run_id, now),
+        )
+        db.execute(
+            "INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (workspace_id, "pause-" + run_id, "pause",
+             json.dumps({"root": str(root), "run_id": run_id}), "running", now),
+        )
+    return db_path
+
+
+def test_pause_waits_for_task_boundary_then_pauses(tmp_path):
+    root = tmp_path / "repo"
+    run_id = "running-pause"
+    db_path = _pause_fixture(root, run_id, "running", "running")
+
+    assert worker._process_pause_command(db_path, worker._identity(root), "pause-" + run_id, run_id) is False
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE apl_authorized_run_tasks SET status='completed' WHERE run_id=?", (run_id,))
+
+    assert worker._process_pause_command(db_path, worker._identity(root), "pause-" + run_id, run_id) is True
+    with sqlite3.connect(db_path) as db:
+        run = db.execute("SELECT status,reason FROM apl_authorized_runs WHERE run_id=?", (run_id,)).fetchone()
+        command = db.execute("SELECT state,result_json FROM worker_commands WHERE command_id=?",
+                             ("pause-" + run_id,)).fetchone()
+    assert run == ("blocked", "paused_at_task_boundary")
+    assert command[0] == "completed"
+    assert json.loads(command[1])["paused"] is True
+
+
+def test_late_pause_of_terminal_run_finishes_as_noop(tmp_path):
+    root = tmp_path / "repo"
+    run_id = "completed-pause"
+    db_path = _pause_fixture(root, run_id, "completed", "completed")
+
+    assert worker._process_pause_command(db_path, worker._identity(root), "pause-" + run_id, run_id) is True
+    with sqlite3.connect(db_path) as db:
+        run = db.execute("SELECT status,reason FROM apl_authorized_runs WHERE run_id=?", (run_id,)).fetchone()
+        command = db.execute("SELECT state,result_json FROM worker_commands WHERE command_id=?",
+                             ("pause-" + run_id,)).fetchone()
+    assert run == ("completed", "")
+    assert command[0] == "completed"
+    assert json.loads(command[1]) == {"paused": False, "reason": "run_terminal", "run_status": "completed"}
 
 
 def test_mcp_stdio_handoff_between_two_clients(tmp_path):
@@ -150,3 +611,199 @@ def test_mcp_stdio_handoff_between_two_clients(tmp_path):
             subprocess.run(["taskkill", "/PID", str(worker_pid), "/F"], capture_output=True)
         else:
             os.kill(worker_pid, 9)
+
+
+def test_watchdog_queues_one_resume_for_recoverable_missing_artifact_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "_cli_version_drift", lambda *_: None)
+    from agentflow.apl import (ExecutionLimits, FinancialBudgetMode, FinancialBudgetPolicy,
+        JobProposal, SQLiteAuthorizedExecutionStore, TaskExecutionLimits,
+        VerifiedExecutionGrant)
+    from agentflow.apl.contracts import CycleSnapshot, ExecutionOutcome, APLState
+    from agentflow.apl.failure_recovery import QualityResult
+    from agentflow.apl.authorized_execution import _utc_now
+    from agentflow.planning import digest
+
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    snapshot = CycleSnapshot("watch-cycle", "test gate recovery", ("tests",), APLState.READY,
+        (JobProposal("test", "add actual test", (), ("tests",), ("criterion-test",)),), (), 0, 0,
+        plan_digest="sha256:" + "a" * 64, plan_revision_id="watch-revision")
+    grant = VerifiedExecutionGrant(
+        grant_id="watch-grant", request_digest="sha256:" + "b" * 64,
+        proposal_id="watch-cycle", approved_plan_digest=snapshot.plan_digest, revision=1,
+        plan_revision_id=snapshot.plan_revision_id, accepted_plan_digest=snapshot.plan_digest,
+        workspace_id="watch-workspace", workspace_path=str(root.resolve()),
+        workspace_identity_digest="sha256:" + "c" * 64, allowed_operations=("job:test",),
+        authorized_scope=("tests",), expires_at="2099-01-01T00:00:00+00:00",
+        limits=ExecutionLimits(max_jobs=1, max_attempts_per_job=2, max_seconds=60,
+                               max_estimated_budget=1), state="approved", operator_identity="test",
+        executor_id="codex", executor_version="test", task_limits_by_job=(
+            ("test", TaskExecutionLimits(2, 60, 1)),),
+        budget_policy=FinancialBudgetPolicy(FinancialBudgetMode.ESTIMATED_COST_ACCEPTED, 1, "USD"))
+    apl = SQLiteAuthorizedExecutionStore(str(db_path))
+    run_id = apl.create(cycle_id=snapshot.cycle_id, grant=grant, snapshot=snapshot)
+    now = _utc_now()
+    reservation = apl.reserve_next(run_id, snapshot.jobs[0], grant=grant, now=now)
+    apl.mark_running(run_id, "test", now=now)
+    outcome = ExecutionOutcome("succeeded", "test gate failed", (
+        {"kind": "git_review", "operation_id": reservation["operation_id"], "state": "FAILED"},
+        {"kind": "acceptance_evaluation", "gate_receipts": [{"status": "fail",
+            "failure_diagnostic": {"kind": "artifact_check_failed", "effects": [
+                {"effect_status": "missing", "path": "tests/test_expected.py"}]}}]},))
+    apl.record_outcome(run_id, "test", outcome, validated=False, elapsed_seconds=1,
+                       now=now, quality_result=QualityResult.FAIL, budget_currency="USD")
+    apl.escalate_ifr(run_id, "test", task_state="failed", now=now,
+        summary={"diagnosis": {"effect_state": "effects_possible"}, "decision": {"retry": False}})
+    workspace_id = "watch-workspace"
+    identity = worker._identity(root)
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (workspace_id, "watch-worker", str(db_path), run_id, str(root), identity,
+             None, "", now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+            (run_id, workspace_id, digest({"run_id": run_id}), "blocked", now, now))
+    worker._queue_recoverable_gate_ifr(root, "watch-worker", db_path)
+    worker._queue_recoverable_gate_ifr(root, "watch-worker", db_path)
+    with sqlite3.connect(db_path) as db:
+        queued = db.execute("SELECT kind,state,payload_json FROM worker_commands").fetchall()
+    assert len(queued) == 1
+    assert queued[0][:2] == ("resume", "queued")
+    assert json.loads(queued[0][2])["run_id"] == run_id
+
+
+def _insert_expired_local_contract_candidate(root, *, apl_status="blocked",
+                                             reason="local_execution_contract_expired",
+                                             managed_state="blocked", contract_state="active",
+                                             task_state="ready", cancelled=False, expires_at=None):
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    binding = {"expires_at": (expires_at or datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+               "executor_id": "codex", "executor_version": "1.2.3",
+               "authorized_scope": ["tests"], "limits": {"max_jobs": 2},
+               "task_limits_by_job": [["task", {"max_attempts": 2}]]}
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (workspace_id, "expiry-worker", str(db_path), "expiry-run", str(root.resolve()),
+             workspace_id, None, "", now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+            ("expiry-run", workspace_id, "start-digest", managed_state, now, now))
+        db.execute("INSERT INTO apl_local_execution_contracts VALUES(?,?,?,?,?,?,?)",
+            ("expiry-contract", "original-op", "expiry-cycle", "{}", "digest",
+             contract_state, now))
+        db.execute("INSERT INTO apl_authorized_runs(run_id,cycle_id,grant_id,binding_json,binding_digest,plan_json,plan_digest,status,started_at,reason) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("expiry-run", "expiry-cycle", "expiry-contract", json.dumps(binding), "binding",
+             "{}", "plan", apl_status, now, reason))
+        db.execute("INSERT INTO apl_authorized_run_tasks(run_id,job_id,status,operation_id,updated_at) "
+                   "VALUES(?,?,?,?,?)", ("expiry-run", "task", task_state, "task-op", now))
+        if cancelled:
+            db.execute("INSERT INTO apl_authorized_run_events(run_id,event_type,payload_json,occurred_at) "
+                       "VALUES(?,?,?,?)", ("expiry-run", "run.cancel_requested", "{}", now))
+    return db_path, binding
+
+
+def test_watchdog_automatically_queues_expiry_continuation_once_without_changing_authorization(
+        tmp_path, monkeypatch):
+    root = tmp_path / "expiry-auto"
+    db_path, binding = _insert_expired_local_contract_candidate(root)
+    monkeypatch.setattr(worker, "_cli_version_drift", lambda *_: None)
+
+    worker._queue_expired_contract_continuity(root, "expiry-worker", db_path)
+    worker._queue_expired_contract_continuity(root, "expiry-worker", db_path)
+    with sqlite3.connect(db_path) as db:
+        commands = db.execute("SELECT command_id,kind,state,payload_json FROM worker_commands").fetchall()
+        persisted_binding = json.loads(db.execute(
+            "SELECT binding_json FROM apl_authorized_runs WHERE run_id='expiry-run'").fetchone()[0])
+    assert len(commands) == 1
+    command_id, kind, state, payload = commands[0]
+    assert command_id == "expiry-continuity-" + __import__("hashlib").sha256(
+        b"expiry-run").hexdigest()[:40]
+    assert (kind, state) == ("resume", "queued")
+    assert json.loads(payload)["run_id"] == "expiry-run"
+    assert persisted_binding == binding
+
+
+@pytest.mark.parametrize("candidate", [
+    {"apl_status": "blocked", "reason": "ifr_intervention_required"},
+    {"apl_status": "cancelled", "managed_state": "cancelled"},
+    {"apl_status": "blocked", "reason": "paused_at_task_boundary", "managed_state": "paused"},
+    {"cancelled": True},
+    {"contract_state": "revoked"},
+    {"task_state": "unknown"},
+    {"task_state": "failed"},
+])
+def test_watchdog_preserves_paused_cancelled_revoked_and_ambiguous_expiry_runs(
+        tmp_path, monkeypatch, candidate):
+    root = tmp_path / ("expiry-block-" + str(len(list(tmp_path.iterdir()))))
+    db_path, _ = _insert_expired_local_contract_candidate(root, **candidate)
+    monkeypatch.setattr(worker, "_cli_version_drift", lambda *_: None)
+    worker._queue_expired_contract_continuity(root, "expiry-worker", db_path)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM worker_commands").fetchone()[0] == 0
+
+
+def test_watchdog_queues_expiry_continuity_for_confirmed_version_drift(tmp_path, monkeypatch):
+    root = tmp_path / "expiry-drift"
+    db_path, _ = _insert_expired_local_contract_candidate(root)
+    monkeypatch.setattr(worker, "_cli_version_drift", lambda *_: "executor_version_drift")
+    worker._queue_expired_contract_continuity(root, "expiry-worker", db_path)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM worker_commands").fetchone()[0] == 1
+
+
+def test_watchdog_queues_near_expiry_continuity_at_safe_task_boundary(tmp_path, monkeypatch):
+    root = tmp_path / "near-expiry-boundary"
+    db_path, _ = _insert_expired_local_contract_candidate(
+        root, task_state="running",
+        expires_at=datetime.now(timezone.utc) + timedelta(seconds=120))
+    monkeypatch.setenv("AGENTFLOW_GRANT_CONTINUITY_WINDOW_SECONDS", "300")
+    monkeypatch.setattr(worker, "_cli_version_drift", lambda *_: None)
+
+    worker._queue_expired_contract_continuity(root, "expiry-worker", db_path)
+    with sqlite3.connect(db_path) as db:
+        queued = db.execute("SELECT kind,state FROM worker_commands").fetchall()
+        contracts = db.execute("SELECT COUNT(*) FROM apl_local_execution_contracts").fetchone()[0]
+    assert queued == [("resume", "queued")]
+    assert contracts == 1
+
+
+def test_watchdog_queues_version_drift_continuity_at_safe_task_boundary(tmp_path, monkeypatch):
+    root = tmp_path / "version-drift-boundary"
+    db_path, _ = _insert_expired_local_contract_candidate(
+        root, task_state="running",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
+    monkeypatch.setattr(worker, "_cli_version_drift", lambda *_: "executor_version_drift")
+
+    worker._queue_expired_contract_continuity(root, "expiry-worker", db_path)
+    worker._queue_expired_contract_continuity(root, "expiry-worker", db_path)
+    with sqlite3.connect(db_path) as db:
+        queued = db.execute("SELECT command_id,kind,state FROM worker_commands").fetchall()
+        contracts = db.execute("SELECT COUNT(*) FROM apl_local_execution_contracts").fetchone()[0]
+    assert len(queued) == 1
+    assert queued[0][1:] == ("resume", "queued")
+    assert contracts == 1
+
+
+def test_worker_resume_queue_fences_duplicate_requests(tmp_path, monkeypatch):
+    root = tmp_path / "resume-fence"
+    db_path = _init_workspace(root)
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (workspace_id, "resume-worker", str(db_path), "resume-run", str(root.resolve()),
+             workspace_id, None, "", now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+            ("resume-run", workspace_id, "digest", "blocked", now, now))
+    monkeypatch.setattr(worker, "inspect", lambda *_a, **_k: {
+        "active": True, "run": {"apl": {"status": "blocked"}, "state": "blocked"}})
+    first = worker.command(root, "resume", "resume-run")
+    second = worker.command(root, "resume", "resume-run")
+    assert first["state"] == second["state"] == "resume_queued"
+    assert second.get("reused") is True
+    with sqlite3.connect(db_path) as db:
+        count = db.execute("SELECT COUNT(*) FROM worker_commands WHERE kind='resume' AND state='queued'").fetchone()[0]
+    assert count == 1

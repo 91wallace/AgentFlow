@@ -210,7 +210,8 @@ class SDDStore(SQLiteStore):
             raise ValueError("classification contains unapproved fields")
         if set(decision) - {"status", "provider_id", "model_id", "reason", "alternatives", "budget_status",
                             "verified_capabilities", "rejected_alternatives", "constraints",
-                            "budget_prediction", "authorization_required", "dispatch_allowed"}:
+                            "budget_prediction", "authorization_required", "selection_authorized",
+                            "execution_authorized", "policy_digest"}:
             raise ValueError("routing decision contains unapproved fields")
         if classification.get("complexity") not in {"simple", "standard", "complex"} or classification.get("risk") not in {"low", "medium", "high"}:
             raise ValueError("classification values are invalid")
@@ -225,7 +226,7 @@ class SDDStore(SQLiteStore):
                 raise ValueError("classification provenance must be bounded identifiers")
         if decision.get("status") not in {"blocked", "proposal", "same_selection"}:
             raise ValueError("routing decision status is invalid")
-        if decision.get("reason") not in {"policy_disabled", "latency_budget_unverifiable_from_catalog",
+        if decision.get("reason") not in {"policy_disabled", "no_authorized_alternatives", "latency_budget_unverifiable_from_catalog",
                 "cost_budget_cannot_be_estimated_without_token_budget", "no_verified_sufficient_model",
                 "lowest_declared_cost_within_known_capabilities"}:
             raise ValueError("routing decision reason is not a controlled code")
@@ -246,7 +247,9 @@ class SDDStore(SQLiteStore):
         valid_reasons = {"model_unavailable_or_stale", "context_capacity_unknown_or_insufficient",
                          "required_capability_unverified", "advanced_quality_not_verified",
                          "cost_metadata_unavailable", "estimated_cost_exceeds_budget",
-                         "eligible_but_ranked_lower"}
+                         "eligible_but_ranked_lower", "binding_not_authorized",
+                         "provider_adapter_unavailable", "adapter_model_selection_unsupported",
+                         "adapter_binding_unavailable", "model_inventory_unavailable_or_stale"}
         if not isinstance(rejected, (list, tuple)) or len(rejected) > 100:
             raise ValueError("rejected alternatives invalid")
         for item in rejected:
@@ -294,7 +297,9 @@ class SDDStore(SQLiteStore):
                         "classification": classification, "catalog_digest": catalog_digest,
                         "policy_digest": policy_digest, "policy_snapshot": policy_snapshot,
                         "budget_snapshot": budget_snapshot,
-                        "decision": {**decision, "authorization_required": True, "dispatch_allowed": False}}
+                        "decision": {**decision, "authorization_required": True,
+                                     "selection_authorized": bool(decision.get("selection_authorized", False)),
+                                     "execution_authorized": False}}
             decision_digest = digest(snapshot)
             previous = db.execute("SELECT decision_digest FROM routing_decisions WHERE decision_id=?", (decision_id,)).fetchone()
             if previous:

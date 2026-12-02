@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import shutil
@@ -9,10 +10,11 @@ import subprocess
 
 from .contracts import (AgentResult, ExecutionError, ExecutionRequest, ProcessResult,
                        ProcessSpec)
+from .models import ModelDescriptor
 
 
 _VERSION = re.compile(r"\b(?:agy\s*)?v?(\d+)\.(\d+)\.(\d+)\b", re.IGNORECASE)
-_MODEL_LINE = re.compile(r"^\s*([a-z0-9][a-z0-9._:/-]*)\s{2,}", re.IGNORECASE)
+_MODEL_LINE = re.compile(r"^\s*([a-z0-9][a-z0-9._:/-]*)\s+", re.IGNORECASE)
 _MIN_VERSION = (1, 2, 0)
 
 
@@ -48,10 +50,26 @@ class AntigravityAdapter:
             raise ExecutionError(f"pré-checagem Antigravity rejeitada: {args[0]}")
         return result.stdout + result.stderr
 
+    def discover_models(self) -> tuple[ModelDescriptor, ...]:
+        """Return only model IDs actually listed by the installed `agy` CLI."""
+        observed_at = datetime.now(timezone.utc).isoformat()
+        output = self._probe("models")
+        models = []
+        for line in output.splitlines():
+            match = _MODEL_LINE.match(line)
+            if match and match.group(1).casefold() != "fetching":
+                models.append(ModelDescriptor(
+                    "google-antigravity", match.group(1), "unreported",
+                    availability="available", observed_at=observed_at,
+                    source="agy models"))
+        return tuple(models)
+
     def prepare(self, request: ExecutionRequest) -> ProcessSpec:
         selection = request.model_selection
         if selection is not None and (selection.mode != "manual" or selection.agent_id != self.adapter_id):
             raise ExecutionError("Antigravity exige seleção explícita de modelo por tentativa")
+        if request.session_mode not in {"default", "isolated_review", "inference_only"}:
+            raise ExecutionError("invalid Antigravity session mode")
         # Native execution settings belong to this agent CLI; AgentFlow does not
         # inject or translate sandbox modes into the invocation.
         if request.policy.approval is not None:
@@ -78,13 +96,20 @@ class AntigravityAdapter:
             raise ExecutionError("modelo Antigravity não confirmado no catálogo local")
         message = json.dumps({"event": "user", "message": {"content": request.instruction}},
                              ensure_ascii=False, separators=(",", ":")) + "\n"
+        review_only = request.session_mode == "isolated_review"
+        plan_only = review_only or request.session_mode == "inference_only"
+        mode_args = ("--mode", "plan") if plan_only else ()
         return ProcessSpec(
             self.executable,
             ("--input-format", "stream-json", "--output-format", "stream-json",
+             *mode_args,
              *(("--model", model) if selection else ()), "--print-timeout", f"{request.policy.timeout_seconds}s"),
             request.workspace.resolve(), message, (), self.adapter_id, version,
             "unknown", "unknown",
-            ("headless", "stream-json", "manual-model" if selection else "native-default-model", "model-inventory-checked" if selection else "native-default-selection",
+            ("headless", "stream-json", *(('native-plan-mode',) if plan_only else ()),
+             *(("fresh-ephemeral-session", "resume-not-used") if review_only else ()),
+             *(('inference-only',) if request.session_mode == "inference_only" else ()),
+             "manual-model" if selection else "native-default-model", "model-inventory-checked" if selection else "native-default-selection",
              "permission-mode-observable", "native-sandbox-config-unmodified",
              "network-enforcement-unknown"), self.api_version,
             selection.provider_id if selection else "", model)
