@@ -55,7 +55,34 @@ class SubagentDispatcher:
             log_directory = Path(root or Path.cwd()) / ".agentflow" / "runs" / "model-gateway-cli"
             return CLIInferenceProvider({adapter_id: adapter}, LocalRuntime(log_directory), log_directory)
         from .agents.gateway import OpenAICompatibleProvider
-        return OpenAICompatibleProvider()
+        return OpenAICompatibleProvider(
+            model=gateway.get("model", ""), endpoint=gateway.get("endpoint", ""),
+            api_key_env=gateway.get("api_key_env", ""),
+            timeout_seconds=float(gateway.get("timeout_seconds", 60)))
+
+    def create_native_executor(
+        self,
+        *,
+        root=None,
+        allowed_tools: frozenset[str] = frozenset(),
+        tool_handlers: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
+        contextual_tool_handlers: dict[str, Callable[[dict[str, Any], dict[str, Any]], Any]] | None = None,
+        tool_schemas: dict[str, dict[str, Any]] | None = None,
+        authorize_tool: Callable[[str, dict[str, Any]], bool] | None = None,
+        workspace_root=None,
+    ):
+        """Build a NativeGatewayExecutor over the configured Model Gateway provider."""
+        if (self.config is None or not self.config.inference_gateway
+                or self.config.inference_gateway.get("provider") != "openai_compatible"):
+            return None
+        provider = self.create_inference_provider(root=root)
+        if provider is None:
+            return None
+        from .agents.native_executor import NativeGatewayExecutor
+        return NativeGatewayExecutor(provider, allowed_tools=allowed_tools, tool_handlers=tool_handlers,
+                                     contextual_tool_handlers=contextual_tool_handlers,
+                                     tool_schemas=tool_schemas, authorize_tool=authorize_tool,
+                                     workspace_root=workspace_root)
 
     def dispatch(
         self,
