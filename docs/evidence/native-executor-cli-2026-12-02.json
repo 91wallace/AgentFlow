@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "requirement": "AF-MDM-08",
+  "cli": {
+    "opt_in": "agentflow apl run --native-executor",
+    "resume_binding": "native-gateway id and digest-pinned non-secret gateway config",
+    "tools": ["read_file", "write_file"],
+    "tool_authorization": "intersection of APL task scope and verified grant scope; workspace path and symlink checks"
+  },
+  "ati_selected_tests": {
+    "configuration_and_controller": {
+      "files": ["tests/test_native_executor.py", "tests/test_inference_gateway.py", "tests/test_gateway_config_runtime.py"],
+      "result": "23 passed in 1.99s"
+    },
+    "streaming": {
+      "files": ["tests/test_native_executor.py", "tests/test_inference_gateway.py"],
+      "result": "18 passed in 1.31s",
+      "covers": ["stream terminal required", "structured tool call", "provider usage aggregation"]
+    },
+    "usage_and_latency_receipt": {
+      "files": ["tests/test_native_executor.py"],
+      "result": "9 passed in 1.22s",
+      "covers": ["input/output/total tokens when reported", "cached/cache-write tokens when reported", "unknown usage remains absent", "provider latency recorded"]
+    }
+  },
+  "agentflow_check_quick": {
+    "status": "passed",
+    "elapsed_seconds": 8.845,
+    "checks": {
+      "config": {"status": "passed", "exit_code": 0},
+      "compile": {"status": "passed", "exit_code": 0},
+      "architecture": {"status": "passed", "exit_code": 0, "summary": "10 passed in 7.87s"}
+    }
+  },
+  "external_homologation": {
+    "status": "pending",
+    "reason": "No API provider credential present; no real inference was attempted"
+  },
+  "maturity": "L3 composition and L4 synthetic controller demonstration; not L5"
+}

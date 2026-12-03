@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "requirement": "AF-MDM-03",
+  "selection": {
+    "engine": "AdaptiveTestIntelligence.select_tests",
+    "changed_paths": [
+      "src/agentflow/apl/initial_planning.py",
+      "src/agentflow/validation/ati.py"
+    ],
+    "focused_candidates": [
+      "tests/test_apl_initial_planning.py",
+      "tests/test_ati.py"
+    ],
+    "uncertain": false,
+    "selected_candidates": 2
+  },
+  "pytest": {
+    "status": "passed",
+    "summary": "37 passed in 20.13s",
+    "files": [
+      "tests/test_apl_initial_planning.py",
+      "tests/test_ati.py"
+    ]
+  },
+  "agentflow_check_quick": {
+    "status": "passed",
+    "elapsed_seconds": 9.606,
+    "checks": {
+      "config": {"status": "passed", "exit_code": 0},
+      "compile": {"status": "passed", "exit_code": 0},
+      "architecture": {"status": "passed", "exit_code": 0, "summary": "10 passed in 8.60s"}
+    }
+  },
+  "incremental_evidence": {
+    "objective_gate_reuse_and_dependency_invalidation": "previous focused integration tests passed; see docs/autonomous-platform-progress.md",
+    "transitive_selection_attempt": {
+      "candidates": 119,
+      "selected": 55,
+      "status": "interrupted_without_complete_report",
+      "observed_failures": 3,
+      "cause": "not classified; full failure report was not preserved"
+    }
+  },
+  "maturity": "L3; not operational acceptance"
+}

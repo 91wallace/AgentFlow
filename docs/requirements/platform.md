@@ -167,6 +167,10 @@ Validacao sintetica nao homologa providers reais.
   execução de efeitos externos.
 - Git-Aware Review preserva alterações prévias, usa baseline e scope explícitos,
   valida findings e correções, limita ciclos e não conclui sem gates/evidências.
+  No inventário de arquivos não rastreados, repositórios Git aninhados são
+  registrados como caminhos opacos e não são lidos como arquivos regulares. Um
+  task cujo scope se sobreponha ao repositório aninhado é bloqueado; scopes
+  disjuntos podem continuar sem alterar nem ocultar esse artefato.
   O ReviewJournal liga cada operation ID a run/cycle/task/attempt, binding e
   digest do baseline; snapshots guardam identidade do root/worktree, HEAD/ref,
   índice, estado de arquivos e diffs com hashes antes/depois; o receipt do

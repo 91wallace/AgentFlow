@@ -1,0 +1,683 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-02",
+  "goal": "Master Development Mission AF-MDM-01..08",
+  "ati": {
+    "selected_tests": [
+      "tests/test_apl_initial_planning.py",
+      "tests/test_ati.py",
+      "tests/test_objective_gate.py",
+      "tests/test_native_executor.py"
+    ],
+    "result": "60 passed in 32.10s",
+    "quick_check": {
+      "result": "passed",
+      "elapsed_seconds": 8.99,
+      "architecture": "10 passed in 8.20s"
+    },
+    "evidence_behavior": [
+      "transitive dependency impact and conservative criterion coverage",
+      "exact ATI evidence reuse",
+      "dependency and check contract invalidation",
+      "native executor usage/cache/latency receipt handling"
+    ],
+    "validation_runner_selection": {
+      "changed_paths": [
+        "src/agentflow/validation/objective_gate.py",
+        "src/agentflow/validation/ati.py",
+        "src/agentflow/apl/initial_planning.py"
+      ],
+      "selected_by_transitive_dependency_graph": [
+        "tests/test_apl_initial_planning.py",
+        "tests/test_ati.py",
+        "tests/test_objective_gate.py",
+        "tests/test_phase5_scheduler.py"
+      ],
+      "executed": [
+        "tests/test_ati.py",
+        "tests/test_objective_gate.py",
+        "tests/test_apl_initial_planning.py"
+      ],
+      "result": "51 passed in 31.98s",
+      "integration": "APL planning selects by dependency graph; Objective Gate runner persists, reuses exact evidence, and invalidates on source/test/check contract changes; generic ValidationScheduler retains explicit mandatory gate selection and was not modified to risk omitting required gates"
+    },
+    "integration_fix": {
+      "gap": "APL acceptance gates run from a copied snapshot excluding .agentflow, so objective_gate had no access to the shared state.sqlite3 and cached evidence did not survive gates.",
+      "change": [
+        "PlanGateAcceptanceVerifier passes the workspace state.sqlite3 only to the objective_gate module.",
+        "The path is constrained to the canonical state.sqlite3 directly under the same .agentflow control root as acceptance-evidence.",
+        "objective_gate accepts --ati-db, persists evidence there, and rejects symlinks/noncanonical locations."
+      ],
+      "tests": [
+        "tests/test_objective_gate.py::test_objective_gate_persists_ati_in_workspace_database_outside_snapshot",
+        "tests/test_apl_codex_execution.py::test_plan_gate_acceptance_verifier_requires_independent_gate_and_persists_evidence"
+      ],
+      "result": "2 passed in 2.48s",
+      "proven_behavior": "runner first executes, reuses exact evidence on unchanged dependencies, then executes and reports invalidation after a dependency digest changes.",
+      "status": "integrated in code; MP15 predates this change and is not credited for persistent ATI reuse",
+      "selected_validation": {
+        "selected_by_ati": [
+          "tests/test_apl_authorized_execution.py",
+          "tests/test_apl_codex_execution.py",
+          "tests/test_objective_gate.py",
+          "tests/test_state_validation_boundary.py"
+        ],
+        "executed": [
+          "tests/test_apl_codex_execution.py",
+          "tests/test_objective_gate.py"
+        ],
+        "result": "24 passed in 15.24s",
+        "diff_check": "passed; CRLF normalization warnings only"
+      }
+    },
+    "operational_runner_fixture": {
+      "fixture": "<local-fixture>",
+      "gates": [
+        "initial",
+        "unchanged",
+        "dependency_changed"
+      ],
+      "summaries": [
+        "ATI executed: mission-ati-operational",
+        "ATI reused: mission-ati-operational",
+        "ATI executed: mission-ati-operational; ATI invalidated: mission-ati-operational"
+      ],
+      "check_execution_count": 2,
+      "result": "2 executions over 3 gates; persistent evidence reused only with identical source/test/check digests"
+    },
+    "post_mcp_fixture_validation": {
+      "selected_by_dependency_graph": [
+        "tests/test_worker_and_mcp.py"
+      ],
+      "executed": [
+        "tests/test_worker_and_mcp.py::test_mcp_stdio_handoff_between_two_clients",
+        "tests/test_objective_gate.py::test_objective_gate_persists_ati_in_workspace_database_outside_snapshot",
+        "tests/test_apl_codex_execution.py::test_plan_gate_acceptance_verifier_requires_independent_gate_and_persists_evidence"
+      ],
+      "result": "3 passed in 50.08s; 60 deselected",
+      "character": "synthetic subprocesses/local adapters; not provider homologation"
+    },
+    "pt_br_context_benchmark": {
+      "test": "tests/test_prompt_cache.py::test_context_budget_pt_br_preserves_required_semantics_and_reports_bytes_only",
+      "result": "ATI selected 5 files; all 5 executed: 44 passed in 14.43s (including 2 direct prompt-budget checks)",
+      "proves": [
+        "Portuguese accented mandatory instructions, requirements, acceptance and authorization preserved byte-for-byte",
+        "UTF-8 byte reduction measured separately from tokens",
+        "estimated_tokens, effective_tokens and provider cache confirmation remain null"
+      ],
+      "tokenizer_probe": {
+        "tokenizers": false,
+        "transformers": false,
+        "tiktoken": false
+      },
+      "selected_by_ati": [
+        "tests/test_approval_security_boundary.py",
+        "tests/test_foundation.py",
+        "tests/test_native_cli_default_selection.py",
+        "tests/test_prompt_cache.py",
+        "tests/test_state_validation_boundary.py"
+      ]
+    },
+    "cache_capability_validation": {
+      "changed": [
+        "src/agentflow/agents/native_executor.py",
+        "src/agentflow/prompt_cache.py",
+        "tests/test_native_executor.py",
+        "tests/test_prompt_cache.py"
+      ],
+      "selected_by_ati": 42,
+      "executed": [
+        "tests/test_prompt_cache.py",
+        "tests/test_native_executor.py"
+      ],
+      "result": "19 passed in 7.56s",
+      "behavior": "No provider cache hint unless exact provider-specific capability is declared; OpenAI-compatible provider without cache capability receives no hint; provider-specific helper returns no hints by default"
+    }
+  },
+  "worker": {
+    "test": "tests/test_worker_and_mcp.py::test_replacement_worker_recovers_safe_interrupted_start_and_dispatches_once",
+    "result": "1 passed in 24.60s",
+    "recovery_boundary": "interrupted start before an APL execution contract exists",
+    "tasks_completed": 2,
+    "attempts_per_task": 1,
+    "start_commands": 1,
+    "requeues": 1,
+    "shutdown": "normal fenced request_stop",
+    "paused_boundary_resume_recovery": {
+      "test": "tests/test_worker_and_mcp.py::test_worker_recovery_replays_paused_boundary_resume_without_completed_task_dispatch",
+      "ati_selected": [
+        "tests/test_worker_and_mcp.py"
+      ],
+      "result": "1 passed in 2.55s after fixing fixture database path; initial harness run failed because it imported a nonexistent database_path helper",
+      "fixture": "isolated persistent SQLite APL/Worker state; detached replacement Worker subprocess launched normally; its CLI child dispatch was redirected by a scoped sitecustomize test fixture to the real APL controller with synthetic executor",
+      "recovery": "interrupted resume requeued once only because APL was paused_at_task_boundary and no task was in flight",
+      "dispatch": "detached replacement Worker launched the CLI subprocess; previously completed task remained completed with attempts=1; only pending dependent task dispatched and completed with attempts=1; command exit_code=0; one recovery event",
+      "shutdown": "fixture stopped the replacement Worker with the normal fenced request_stop protocol; subprocess exited 0",
+      "limitation": "CLI program entry was patched only inside the isolated test subprocess to use the deterministic APL controller and synthetic executor; real provider execution is not claimed"
+    }
+  },
+  "mcp": {
+    "test": "tests/test_worker_and_mcp.py::test_mcp_stdio_handoff_between_two_clients",
+    "result": "final SSH-enabled rerun: 1 passed in 44.81s",
+    "character": "independent local MCP clients and test-owned loopback sshd, ephemeral test key, synthetic authorization/adapters; not provider or remote SSH homologation",
+    "assertions": [
+      "client 1 starts authorized APL run and exits normally",
+      "client 2 reconnects and observes identical run identity and completed task states",
+      "persisted grant and local execution contract scope are checked",
+      "same detached Worker PID continues; attempts do not increase; exactly one start command exists",
+      "the same run and all four completed tasks are independently read through agentflow apl run-status",
+      "test-owned sshd on loopback authenticates with a generated fixture key; SSH client reads the active Worker PID and exits normally; no host sshd service or user credential is used",
+      "both clients close normally and fixture requests fenced Worker shutdown",
+      "CLI run-status, after both independent MCP clients, read the same run ID and four completed tasks without increasing attempts"
+    ],
+    "classification": "synthetic evidence for MCP→MCP and MCP→CLI same-run continuity; not full multiprovider CLI conformance"
+  },
+  "mp14": {
+    "run_id": "[identifier-redacted]",
+    "executor": "Antigravity 1.5.22 / gemini-4-hydrogen-low",
+    "planner_quota_transfer": "fault injected once; authorization transferred to the configured alternative",
+    "task_dispatches": 1,
+    "acceptance_gate": "PASS; greeting artifact confirmed",
+    "git_review": "INCOMPLETE, no findings or context requests; run remains blocked/effects_possible and is not resumed",
+    "investigation": "operational workspace intentionally uses an unborn HEAD to prohibit agent commits; snapshot recorded executor-only authorship and valid deltas. The task instruction contradicted itself by requiring 'change only src/greet.py' while separately requiring two generated test files, making reviewer acceptance ambiguous.",
+    "action": "preserved run; correct contradictory task contract before any fresh attempt"
+  },
+  "worker_preservation_tests": {
+    "tests": [
+      "test_recovery_preserves_ifr_intervention_instead_of_replaying",
+      "test_worker_launch_idempotency_and_survives_client_exit"
+    ],
+    "result": "2 passed in 2.39s"
+  },
+  "live_workspace_state": {
+    "worker_pid": 6068,
+    "active": false,
+    "mapped_run_id": "run-redacted-1",
+    "run_state": "blocked; effects_possible; grant expired; attempts=1",
+    "effect_state": "effects_possible",
+    "grant": "expired",
+    "action": "preserved; not resumed",
+    "process": "missing; read-only worker status reported worker_process_missing",
+    "heartbeat_at": "2026-12-02T20:01:09.276120+00:00"
+  },
+  "seq_cycle_investigation": {
+    "operation_id": "cycle-redacted-1",
+    "managed_worker_run_state": "failed",
+    "start_command_state": "completed",
+    "start_command_exit_code": 2,
+    "persisted_cycle_id": "b9e1ed116b20804aa2d1647df769bfb9",
+    "cycle_state": "READY",
+    "authorized_apl_run_created": false,
+    "dispatches": 0,
+    "finding": "The stale report of queued work is not current: the start subprocess exited 2 after persisting a READY cycle, before creating an authorized run or dispatching its task. Retained stdout/stderr are digest-only; no diagnostic text or Worker process log is available to reconstruct the exit cause.",
+    "action": "preserved; not restarted or resumed"
+  },
+  "limitations": [
+    "worker recovery after APL spawn remains unproven and unknown effects are not replayed",
+    "ATI has no operational development-run dispatch benchmark yet",
+    "MCP evidence is synthetic and does not certify Codex or Antigravity managed CLI contracts",
+    "MP15 demonstrates managed four-task execution but used one provider and did not run automatic Git Review; it does not satisfy the independent MP failover/review criterion.",
+    "The ATI shared database plumbing was added after MP15, so durable reuse/invalidation evidence is currently deterministic integration testing rather than an operational development-run benchmark.",
+    "MP17c Antigravity executor input/output/total/thinking/cache-read usage is persisted in each APL task evidence receipt; MP15 predates this normalization and has no such fields. Provider-reported cache-read does not confirm cache hit/prefix reuse; transferred planner and Codex reviewer usage were not captured in the APL run.",
+    "Native + Git Review + independent APL acceptance now passes in a synthetic APL/OperationalWorkspace integration fixture; real Native API inference remains unhomologated because OPENAI_API_KEY is absent."
+  ],
+  "maturity": {
+    "AF-MDM-01": "L4 synthetic: detached Worker survives initiator exit; safe start recovery in replacement Worker and safe paused-boundary resume/requeue/dispatch tested; crash recovery with effects_possible remains fail-closed and unproven",
+    "AF-MDM-02": "L4 synthetic same-run attach, task/grant/worker/dispatch continuity; managed CLI/provider homologation pending",
+    "AF-MDM-03": "L4 operational fixture execute/reuse/invalidate; APL development checkpoint benchmark pending",
+    "AF-MDM-05": "L4 operational CLI managed four-task run and same-run reconnection; separate synthetic MCP→MCP→CLI continuity; SSH unavailable",
+    "AF-MDM-04": "L4: real MP17c Codex quota simulation to authorized Antigravity transfer, four tasks, gates and Codex reviews; post-spawn effect reconciliation controlled synthetic only",
+    "AF-MDM-06": "L4 selective durable memory was confirmed in real Antigravity planner inference after authorized transfer; complete hierarchy and ASE/CCG/SharedContext proof pending",
+    "AF-MDM-07": "L3 partial: byte benchmark and actual Antigravity executor usage persisted in APL; token-savings paired benchmark and confirmed cache hit pending",
+    "AF-MDM-08": "L4: fake-provider Native APL tool call, OperationalWorkspace Git Review APPROVED, independent acceptance PASS and artifact publication; external API homologation pending"
+  },
+  "mp15": {
+    "fixture": "<local-fixture>",
+    "preflight_runs": [
+      {
+        "operation_id": "dogfood-mp15",
+        "result": "failed before APL initialization; planner blocked scope expansion (six unrequested tests) after rejecting the task-source proposal; no task dispatch"
+      },
+      {
+        "operation_id": "dogfood-mp15-exact-plan",
+        "result": "failed before APL initialization; explicit-role planner contradicted the linear dependency plan and returned BLOCK; no task dispatch"
+      }
+    ],
+    "run_id": "[identifier-redacted]",
+    "cycle_id": "[identifier-redacted]",
+    "operation_id": "dogfood-mp15-direct-apl",
+    "executor": "Antigravity CLI 1.5.22; CLI-default model binding (model/provider fields were not persisted by this no-role-selection path)",
+    "result": "completed",
+    "tasks": [
+      {
+        "id": "fix-greeting-format",
+        "attempts": 1,
+        "result": "completed",
+        "evidence_digest": "[prompt-digest-redacted]",
+        "functional_tests_passed": 3
+      },
+      {
+        "id": "normalize-greeting-name",
+        "attempts": 1,
+        "result": "completed",
+        "evidence_digest": "[prompt-digest-redacted]",
+        "functional_tests_passed": 7
+      },
+      {
+        "id": "integrate-normalization",
+        "attempts": 1,
+        "result": "completed",
+        "evidence_digest": "[prompt-digest-redacted]",
+        "functional_tests_passed": 11
+      },
+      {
+        "id": "empty-name-contract",
+        "attempts": 1,
+        "result": "completed",
+        "evidence_digest": "[prompt-digest-redacted]",
+        "functional_tests_passed": 15
+      }
+    ],
+    "worker": "detached PID [redacted] processed the persisted queue after the initiating CLI returned; status was reconnected by agentflow apl run-status using the same APL run_id; normal fenced request_stop set PID to zero after completion.",
+    "duplicate_dispatches": 0,
+    "review": "automatic Git Review was not enabled in this direct provided-plan path; the run demonstrates APL dispatch and acceptance gates, not independent code review or multi-provider transfer.",
+    "fixture_suite": "15 passed in 0.05s after completion",
+    "provider_usage_from_cli_receipts": {
+      "input_tokens": 211950,
+      "output_tokens": 15654,
+      "thinking_tokens": 8356,
+      "cache_read_tokens": 879527,
+      "cache_write_tokens": "not reported",
+      "note": "provider CLI event counts; APL persisted receipts do not yet carry these usage fields, so this is not AgentFlow telemetry confirmation"
+    },
+    "worker_shutdown": "normal fenced request_stop; inactive after exit"
+  },
+  "native_executor_evidence": {
+    "apl_authorized_tool_flow": {
+      "tests": [
+        "tests/test_native_executor.py::test_native_executor_dispatches_through_apl_with_tool_and_independent_acceptance",
+        "tests/test_native_executor.py::test_native_executor_cli_apl_composition_pins_gateway_and_enforces_task_scope"
+      ],
+      "result": "2 passed in 1.18s",
+      "scope": "fake provider/controller; authorized read_file, persisted receipt, independent acceptance; not external inference"
+    },
+    "tools": {
+      "mcp": "Configured MCP tools are discovered through CapabilityRouter; dispatch requires mcp:<server>:tool:<name> in both job scope and grant. Calls use CapabilitySession, MCPToolDispatcher and MCPCallJournal. Repeated identical call in one APL attempt is fenced by stable operation identity; ambiguous outcomes become unknown and are not replayed.",
+      "command": "Native tool selects only command_id from the current platform validation allowlist; command:<id> must be in both job and grant. LocalProcessRuntime verifies executable path/digest/version, uses immutable argv without a shell, enforces timeout/output limits; container commands are not exposed in local mode."
+    },
+    "apl_mcp_flow": {
+      "test": "tests/test_native_executor.py::test_native_mcp_tool_runs_under_apl_grant_and_independent_acceptance",
+      "result": "passed",
+      "evidence": "APL grant and cycle execution persisted a native receipt; one configured MCP tool call created the accepted artifact; independent gate completed the run",
+      "characterization": "synthetic local MCP subprocess and fake inference provider; not API provider homologation"
+    },
+    "allowlisted_command_flow": {
+      "test": "tests/test_native_executor.py::test_native_executor_runs_only_task_and_grant_allowlisted_command",
+      "result": "passed",
+      "evidence": "exact allowlisted executable/digest/version and immutable argv ran under task and grant capability; artifact verified",
+      "characterization": "synthetic local subprocess; local runtime does not enforce OS network isolation"
+    },
+    "focused_validation": {
+      "tests": [
+        "tests/test_native_executor.py",
+        "tests/test_local_runtime.py",
+        "tests/test_apl_authorized_execution.py",
+        "tests/test_capability_mcp.py"
+      ],
+      "result": "Native/tool/authorization/runtime/MCP suites: 87 passed in 19.80s; final Native tool tests after duplicate fence: 13 passed in 7.23s",
+      "ati_selection": "source graph complete but broad; directly affected tool, APL authorization, MCP journal and local runtime tests executed"
+    },
+    "external_limitations": [
+      "OPENAI_API_KEY absent; external Native Gateway inference not run",
+      "HTTP in-flight cancellation depends on provider transport support"
+    ],
+    "cache_capability_correction": {
+      "cause": "Native executor previously sent prompt_cache_key based on openai_compatible provider identity only",
+      "change": "Require declared prompt_cache:openai capability in NativeGatewayExecutor; cache_hints_for_provider now requires provider-specific prompt-cache capability",
+      "tests": "tests/test_prompt_cache.py and tests/test_native_executor.py",
+      "result": "19 passed in 7.56s",
+      "operational": "current OpenAICompatibleProvider does not declare prompt-cache capability, therefore runtime sends stable prefix but no cache hint"
+    },
+    "native_review_attempt": {
+      "result": "blocked before a second task dispatch by Git review preflight",
+      "fixture": "temporary local Git workspace, fake inference provider, synthetic reviewer, isolated SQLite state",
+      "diagnostic": "preexisting_changes_in_task_scope for result.txt; no equivalent retry after fixture diagnosis",
+      "impact": "does not invalidate prior Native APL tool/receipt/independent-gate evidence; Native + Git Review + acceptance chain remains unproven"
+    },
+    "apl_git_review_and_acceptance": {
+      "test": "tests/test_native_executor.py::test_native_executor_apl_operational_workspace_git_review_and_acceptance",
+      "ati_selected": [
+        "tests/test_native_executor.py"
+      ],
+      "result": "1 passed in 28.97s",
+      "flow": [
+        "APL verified local grant",
+        "NativeGatewayExecutor fake provider calls authorized write_file",
+        "CLI-equivalent OperationalWorkspace",
+        "ReviewedJobExecutor Git review APPROVED",
+        "independent APL acceptance gate PASS",
+        "reviewed artifact published to source workspace"
+      ],
+      "persisted_evidence": [
+        "native_gateway_receipt",
+        "git_review",
+        "acceptance evidence"
+      ],
+      "characterization": "deterministic synthetic integration; proves APL dispatch and review composition, not external API/provider homologation",
+      "recovery_note": "Initial direct GitChangeTracker fixture failed preflight; replacing it with the same OperationalWorkspace used by the CLI made the integrated flow pass."
+    }
+  },
+  "memory_context_native_focused": {
+    "tests": [
+      "tests/test_context_rehydration.py",
+      "tests/test_prompt_cache.py",
+      "tests/test_native_executor.py"
+    ],
+    "result": "26 passed in 3.93s",
+    "benchmark": {
+      "input_context_bytes": 1153,
+      "optimized_context_bytes": 353,
+      "reduction_bytes": 800,
+      "reduction_ratio": 0.694,
+      "budget_bytes": 350,
+      "over_budget_bytes": 3,
+      "reason": "mandatory context preserved"
+    },
+    "provider_usage_mp16_task1": {
+      "input_tokens": 28227,
+      "output_tokens": 1063,
+      "thinking_tokens": 261,
+      "cache_read_tokens": 76571,
+      "total_tokens": 29290,
+      "cache_write": "not reported",
+      "caveat": "provider-reported cache-read is not cache-hit confirmation; effective tokenization unknown"
+    }
+  },
+  "mp16_update": {
+    "run_id": "[identifier-redacted]",
+    "result": "blocked after task 2; preserved, not resumed",
+    "failure": "Antigravity task 2 exit 0 and independent gate PASS, but Git Review INCOMPLETE because Python/pytest absent from operational workspace PATH; IFR evaluation_inconclusive_requires_evidence, effects_possible, retry false",
+    "quota_transfer": "Codex quota injected once, authorized Antigravity alternative persisted and used",
+    "accepted_tasks": 1
+  },
+  "protected_worker_readonly": {
+    "run_id": "[identifier-redacted]",
+    "worker_pid": 6068,
+    "state": "blocked",
+    "job": "maintenance-evidence-receipt",
+    "attempts": 1,
+    "effect_state": "effects_possible",
+    "grant": "expired",
+    "ifr": "acceptance_criteria_failed; retry=false; failure_not_recoverable",
+    "evidence": "executor process exit 0 and handoff ok=true with two focused tests reported; structured gate rejected subprocess result as ineligible JSON; effects not reconciled",
+    "actions": [
+      "status/intervention/inspect read-only",
+      "never resumed, cancelled, or edited"
+    ],
+    "worker_active": false,
+    "latest_heartbeat_at": "2026-12-02T20:01:09.276120+00:00",
+    "supervisor_diagnosis": "worker_process_missing; grant_expired; managed_run_stopped; ifr_intervention_required"
+  },
+  "interface_gap": {
+    "command": "agentflow apl checklist --run-id run-redacted-2",
+    "result": "KeyError: managed run identity is resolved as APL run id without matching APL row",
+    "impact": "read-only projection failure; run remains preserved"
+  },
+  "mp17c": {
+    "fixture": "<local-fixture>",
+    "operation_id": "dogfood-mp17c-20261202",
+    "run_id": "[identifier-redacted]",
+    "cycle_id": "[identifier-redacted]",
+    "result": "completed",
+    "quota_transfer": {
+      "fault": "codex-planner-quota-once",
+      "occurrences": 1,
+      "authority": "persistently transferred from Codex planner to authorized Antigravity alternative"
+    },
+    "roles": {
+      "planner_after_transfer": "Antigravity CLI 1.5.22 / google-antigravity / gemini-4-hydrogen-low",
+      "executor": "Antigravity CLI 1.5.22 / google-antigravity / gemini-4-hydrogen-low",
+      "reviewer": "Codex CLI 0.173.0"
+    },
+    "tasks": [
+      {
+        "id": "fix-greeting-format",
+        "status": "completed",
+        "attempts": 1,
+        "evidence_digest": "[prompt-digest-redacted]",
+        "review": "APPROVED",
+        "gate": "PASS"
+      },
+      {
+        "id": "normalize-greeting-name",
+        "status": "completed",
+        "attempts": 1,
+        "evidence_digest": "[prompt-digest-redacted]",
+        "review": "APPROVED",
+        "gate": "PASS"
+      },
+      {
+        "id": "integrate-normalization",
+        "status": "completed",
+        "attempts": 1,
+        "evidence_digest": "[prompt-digest-redacted]",
+        "review": "APPROVED",
+        "gate": "PASS"
+      },
+      {
+        "id": "empty-name-contract",
+        "status": "completed",
+        "attempts": 1,
+        "evidence_digest": "[prompt-digest-redacted]",
+        "review": "APPROVED",
+        "gate": "PASS"
+      }
+    ],
+    "dispatches": 4,
+    "duplicate_dispatches": 0,
+    "worker": {
+      "pid": "[identifier-redacted]",
+      "continued_after_initiating_cli_exit": true,
+      "normal_shutdown": "request_stop queued and completed; PID [redacted]"
+    },
+    "reconnect": {
+      "interface": "agentflow apl run-status",
+      "same_run_id": true,
+      "tasks_completed": 4
+    },
+    "provider_usage": {
+      "executor_task_receipts": {
+        "input_tokens": 100503,
+        "output_tokens": 5601,
+        "thinking_tokens": 1618,
+        "total_tokens": 106104,
+        "cache_read_tokens": 237405,
+        "cache_write_tokens": "not reported",
+        "source": "Antigravity provider receipts persisted in APL task evidence"
+      },
+      "planner_after_transfer": {
+        "input_tokens": 16275,
+        "output_tokens": 1713,
+        "thinking_tokens": 1144,
+        "total_tokens": 17988,
+        "source": "Antigravity provider result receipt"
+      },
+      "reviewer_tokens": "not reported",
+      "executor_usage_persisted_in_apl_task_evidence": true,
+      "caveat": "provider cache_read counts do not prove cache hit or reusable prefix; transferred planner/reviewer token usage is not normalized here; APL estimated cost was zero and is not provider cost"
+    },
+    "scope_and_limits": "synthetic greeting fixture under src/tests, empty initialized state, finite grants; not general CLI homologation; post-spawn effects failover remains controlled-synthetic only",
+    "review_operations": [
+      "apl-op-c02da8a569b85e6a0027ac9b1f45a506",
+      "apl-op-7c3c7ff384107fef7bbaa23bee878c12",
+      "apl-op-93506148f4d818fd3ecbc0c26e9d0d5a",
+      "apl-op-ed95336a40a14ae7377b805a78341c60"
+    ]
+  },
+  "worker_shutdown_supervisor_fix": {
+    "change": "PID=[redacted] from fenced normal shutdown suppresses worker_process_missing and heartbeat_late; nonzero dead PID remains diagnosed",
+    "ati_selected": [
+      "tests/test_worker_and_mcp.py"
+    ],
+    "executed": [
+      "supervisor detects genuinely missing PID",
+      "normal shutdown does not report missing PID",
+      "detached worker survives client exit and orderly shutdown"
+    ],
+    "result": "3 passed, 37 deselected in 2.23s",
+    "operational_confirmation": "MP17c status reconnected after normal request_stop; PID=[redacted], run completed, queue empty, supervisor healthy with no diagnoses"
+  },
+  "ifr_post_spawn_controlled_validation": {
+    "ati_selected": [
+      "tests/test_apl_authorized_execution.py",
+      "tests/test_post_spawn_reconciliation.py"
+    ],
+    "focused_tests": "post-spawn effect classification, readiness/cooldown, recovery directive, focused reopening, controller delivery",
+    "result": "8 passed, 60 deselected in 1.25s",
+    "controlled_transfer": {
+      "test": "test_controlled_multiprovider_dogfood_codex_to_antigravity_preserves_run_and_completed_tasks",
+      "result": "1 passed in 0.56s",
+      "limits": "synthetic adapters; unknown effects remain blocked; completed task and context preserved"
+    }
+  },
+  "mp12_artifact_investigation": {
+    "request_id": "[identifier-redacted]",
+    "cycle_id": "[identifier-redacted]",
+    "run_id": "[identifier-redacted]",
+    "recorded_outcome": "RESULT_DECISION BLOCK: src/greet.py absent; ifr_intervention_required; no exit_code 4; no duplicate dispatch",
+    "available_evidence": [
+      "docs/evidence/mp-continuity-dogfood-2026-12-01.md",
+      "docs/autonomous-platform-progress.md"
+    ],
+    "unavailable_evidence": [
+      "scratch/dogfood-mp12 workspace snapshot/delta",
+      "MP12 ReviewJournal",
+      "historical grant/effect reconciliation records"
+    ],
+    "local_operational_db_contains_run": false,
+    "finding": "The missing required artifact is a verified acceptance failure, but the execution-level cause and authorship of its absence cannot be reconstructed from retained evidence.",
+    "recovery": "No safe NO_EFFECT_PROVEN basis; preserve run and do not replay. No new dogfood started until a deterministic cause is established and fixed.",
+    "ifr_runtime_status": "targeted recovery directive integrated; controlled synthetic reconciliation/readiness/cooldown/fingerprint tests are recorded separately; real post-spawn effect reconciliation remains unproven"
+  },
+  "ati_development_validation_runner": {
+    "fixture": "<local-fixture>",
+    "selected_test_file": "tests/test_worker_and_mcp.py",
+    "check": "supervisor_does_not_report_missing_worker_after_normal_shutdown",
+    "gate_passes": 3,
+    "check_executions": 2,
+    "states": [
+      "ATI executed",
+      "ATI reused",
+      "ATI executed; ATI invalidated"
+    ],
+    "pytest": "1 passed, 39 deselected in each executed check",
+    "persistent_evidence": "two passed ATI evidence rows with distinct source digests; unchanged checkpoint reused first evidence",
+    "scope": "real focused regression test in an isolated fixture using Validation Runner and its SQLite ATI store; not a full-suite benchmark"
+  },
+  "mcp_cli_same_run_continuity": {
+    "test": "tests/test_worker_and_mcp.py::test_mcp_stdio_handoff_between_two_clients",
+    "ati_selected": [
+      "tests/test_worker_and_mcp.py"
+    ],
+    "result": "SSH-enabled final cleanup run: 1 passed in 44.81s",
+    "same_run": true,
+    "observed_interfaces": [
+      "MCP client 1 start",
+      "MCP client 2 attach/status/tasks",
+      "agentflow apl run-status"
+    ],
+    "completed_tasks": 4,
+    "attempts_unchanged": true,
+    "persisted_start_commands": 1,
+    "ssh_disconnect": "loopback SSH client read the active Worker PID and disconnected with exit 0; same run later completed through MCP/CLI without duplicate dispatch; isolated server and ephemeral keys are removed by fixture cleanup",
+    "fixture_cleanup": "normal MCP client close and fenced Worker request_stop"
+  },
+  "memory_rehydration_integration": {
+    "changes": [
+      "Role-mode APL request persists canonical workspace project_id",
+      "rehydration derives project and run scope from persisted request and cycle binding, then retrieves scoped SharedContext and hierarchical project memory",
+      "recovery prefix includes selected durable memory and is delivered to initial planner after transfer; raw memory stays out of role-call journal"
+    ],
+    "tests": [
+      "test_context_rehydration_required_sections_and_deduplication",
+      "test_recovery_prefix_rejects_corrupt_digest_and_restart_delivers_context_to_substitute (includes durable memory and initial_plan delivery)",
+      "test_rehydrated_recovery_context_is_forwarded_to_initial_planner",
+      "test_objective_run_role_request_persists_workspace_memory_scope",
+      "test_orchestrator_transfer_preserves_same_request",
+      "persistent specialist memory promotion/restart/scope/invalidation cases (3 focused tests)"
+    ],
+    "results": "4 passed in 3.22s; then 3 passed in 0.96s; recovery prefix slice 4 passed in 1.66s",
+    "ati_selection": {
+      "uncertain": false,
+      "candidates": 119,
+      "selected_transitive": 34,
+      "executed_focused": 4
+    },
+    "actual_provider_invocation": {
+      "fixture": "<local-fixture>",
+      "request_id": "[identifier-redacted]",
+      "project_id": "[identifier-redacted]",
+      "transfer_generation": 1,
+      "transfer_events": 1,
+      "provider": "google-antigravity",
+      "model": "gemini-4-hydrogen-low",
+      "planner_result": "one-task plan created; no worker/task dispatch",
+      "observed_prompt_sha256": "[prompt-digest-redacted]",
+      "seeded_memory_present_in_actual_inference_prompt": true,
+      "seeded_memory_persisted_in_role_journal": false,
+      "usage": "not captured for this focused planning invocation",
+      "scope": "real Antigravity readiness probe plus one transferred planning inference in an isolated local fixture; no executor dispatch"
+    },
+    "ati_runtime_slice_validation": {
+      "selected_by_ati_conservatively": [
+        "tests/test_ccg_integration.py",
+        "tests/test_context_rehydration.py",
+        "tests/test_specialist_memory.py"
+      ],
+      "executed_focused": [
+        "test_rehydrate_orchestrator_context_includes_required_sections_and_deduplicates_shared_context",
+        "test_recovery_prefix_rejects_corrupt_digest_and_restart_delivers_context_to_substitute",
+        "test_candidate_promotion_restart_scope_and_invalidation",
+        "test_runtime_receives_only_relevant_memory_refs",
+        "test_ase_profile_hints_select_ccg_context_for_runtime_worker",
+        "test_ccg_query_can_be_carried_as_versioned_acp_shared_context_reference"
+      ],
+      "result": "6 passed in 1.99s",
+      "coverage": "project-scoped rehydration and SharedContext; digest-checked restart; ASE promotion, invalidation and runtime retrieval; CCG profile context and versioned SharedContext reference",
+      "character": "synthetic local runtime slices; these six tests do not constitute one combined live provider invocation"
+    },
+    "composed_runtime_validation": {
+      "test": "tests/test_specialist_memory.py::test_runtime_composes_recovered_ase_memory_ccg_and_shared_context",
+      "ati_selected": [
+        "tests/test_specialist_memory.py"
+      ],
+      "result": "1 passed in 0.99s",
+      "scenario": "a fresh ASE memory store reads a previously APL-validated project-scoped experience; AutonomousRuntime dispatch retrieves it, requests authorized CCG context, and records both in SharedContext; a second project identity receives no first-project memory",
+      "character": "synthetic local executor and capability authorization; no real provider inference"
+    },
+    "maturity": "L4 selective durable memory retrieval and delivery demonstrated in a real Antigravity planner invocation after authorized transfer, plus combined synthetic ASE/CCG/SharedContext runtime; full real-provider hierarchy acceptance is not L5"
+  },
+  "mission_terminal_assessment": {
+    "state": "COMPLETED_WITH_EXTERNAL_BLOCKERS",
+    "local_executable_work_remaining": false,
+    "external_blockers": [
+      {
+        "delivery": "AF-MDM-08 Native Agent Executor",
+        "blocker": "OPENAI_API_KEY is absent; real Native Gateway API inference could not be homologated",
+        "local_validation": "APL dispatch, authorized tool result, Git Review APPROVED, independent acceptance PASS, and publication passed with deterministic fake provider"
+      }
+    ],
+    "non_blocking_unavailable_measurements": [
+      "official tokenizers are not installed; byte reduction is measured separately and token estimates remain unknown",
+      "no provider-confirmed prompt-cache hit; cache hints are withheld unless the exact provider capability is declared",
+      "provider cache_read counters from Antigravity are reported as usage only, not as confirmed cache hit or optimizer savings"
+    ],
+    "preserved_runs": [
+      "run-redacted-3 remains blocked and was not resumed",
+      "run-redacted-2 remains protected by worker status as blocked/effects_possible with expired grant and missing Worker; no start/resume/cancel was issued",
+      "cycle-redacted-1 was not replayed: managed start failed before authorized run/dispatch; persisted READY cycle preserved"
+    ],
+    "no_commits_or_remote_changes": true
+  },
+  "publication_sanitization": "Personal local paths, process identifiers, run/cycle identifiers, and prompt digests redacted; outcomes and test results retained."
+}

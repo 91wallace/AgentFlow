@@ -39,6 +39,13 @@ Detalhes e limites: [arquitetura](architecture.md), [plataforma](requirements/pl
 
 ## Estado e prioridade
 
+- **IN_PROGRESS — Master Development Mission AF-MDM-01..08:** execução
+  sequencial com critérios canônicos em
+  [requisitos da missão](requirements/master-development-mission.md). O ciclo
+  gerenciado `master-mission-2026-12-02` usa o Worker persistente. Maturidade e
+  evidências são atualizadas por entrega; o plano sequencial legado de seis
+  etapas não reduz o escopo atual de oito entregas.
+
 - **P0 IN_PROGRESS — AF-PLT-04:** execução independente da interface, fonte
   persistente APL/SQLite, reconexão automática por workspace e recuperação
   conservadora por IFR. Reutiliza Worker/Watchdog, LEC/LiveEventBus, MCP e

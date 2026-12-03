@@ -127,6 +127,22 @@ requisito, verificações e evidências. Os smoke checks padrão são CLI/config
 local, sem mutação destrutiva, chamadas externas, inferência ou screenshots para
 componentes backend/CLI.
 
+### AF-VER-01.5 — Evidência incremental ATI em snapshot APL
+
+O objective gate pode ser executado a partir de um snapshot temporário que não
+contém `.agentflow`. Para persistir ATI sem enfraquecer o snapshot, o APL fornece
+ao módulo `agentflow.validation.objective_gate` o caminho do `state.sqlite3`
+canônico do workspace. O receiver valida o nome/localização do banco e recusa
+symlinks. ATI seleciona conservadoramente por dependências conhecidas, reusa
+somente resultado PASS com identidade exata de source/test/check, registra
+proveniência e invalida quando uma dependência muda. Gaps no grafo ampliam a
+seleção; gates obrigatórios continuam selecionados explicitamente. Provas:
+`tests/test_objective_gate.py::test_objective_gate_persists_ati_in_workspace_database_outside_snapshot`
+e `tests/test_apl_codex_execution.py::test_plan_gate_acceptance_verifier_requires_independent_gate_and_persists_evidence`.
+
+Maturidade permanece L3 até benchmark operacional comparar gates executados,
+reusados e invalidados em checkpoints consecutivos de desenvolvimento.
+
 ## Fluxo de integração
 
 ```text

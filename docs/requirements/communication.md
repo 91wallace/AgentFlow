@@ -30,7 +30,7 @@ reais quando houver tokenizer confiável, custo de encode/decode, latência,
 reuso, falhas e custo por tarefa concluída. Estimativas precisam ser marcadas;
 nenhuma mensagem perde semântica necessária só para reduzir tamanho.
 
-## Adaptive Context Architecture (AF-ACA-01 — PLANNED)
+## Adaptive Context Architecture (AF-ACA-01 — IN_PROGRESS)
 
 ACA adapta contexto às capacidades efetivamente anunciadas e confirmadas do
 provider/modalidade selecionada. É uma composição dos mecanismos existentes de
@@ -48,6 +48,21 @@ runtime, fila, dispatcher ou subsistema de memória paralelo.
 | AF-ACA-01.4 | Context Rehydration recompõe somente referências necessárias e ainda verificáveis para o papel/tarefa corrente; ausência ou incompatibilidade degrada para conteúdo integral disponível ou bloqueia, sem inventar contexto. | Testes de digest/linhas/escopo e referências ausentes, com resultado explícito. |
 | AF-ACA-01.5 | Context Optimizer pode deduplicar, compactar ou priorizar conteúdo apenas quando preserva semântica e integridade; decisões e custo/latência/tokens ficam mensuráveis. Otimização PT-BR é complementar e nunca substitui contagem oficial de tokens do provider. | Comparação de contexto original/otimizado, teste de equivalência e benchmark reproduzível por modalidade; estimativas identificadas como tais. |
 | AF-ACA-01.6 | ACA adapta os mecanismos às capacidades reais de CLI Provider, API Provider e Local Runtime Provider. Sessão, cache, streaming, tokenização e orçamento sem suporte confirmado permanecem indisponíveis/desconhecidos. | Testes de capability negotiation e fallback por modalidade/provider, incluindo capacidade desconhecida. |
+
+### Evidência de integração local (2026-12-02)
+
+`JournaledOrchestrator` passa o prefixo estável digest-bound ao executor nativo;
+`NativeGatewayExecutor` serializa o mesmo prefixo canônico na mensagem system.
+Um cache hint só é enviado quando o adapter declara a capability
+provider-specific correspondente; o atual `OpenAICompatibleProvider` não a
+declara, portanto não recebe `prompt_cache_key`. O executor CLI inference-only
+também não recebe hint. A
+telemetria de usage diferencia input/output, cached input e cache-write somente
+quando o provider os reporta. Testes fake verificam payload e opção, não cache
+efetivo nem economia de tokens do provider. O benchmark reproduzível local é em
+bytes (1.153 → 353; 800 bytes/69,4%). O dogfood MP17c persistiu no APL contagens Antigravity de input/output/total/thinking/cache-read; elas medem chamadas do provider, não economia atribuível ao optimizer. Economia de tokens pareada e cache hit confirmado continuam desconhecidos. Implementação seletiva ainda não fornece negociação de
+capabilities para toda combinação de modalidades; AF-ACA-01 permanece
+IN_PROGRESS.
 
 Dependências: AF-GW-02, AF-COM-01/02/03, AF-CCG-03/04, AF-ASE-02, AF-ACR-01/02
 e AF-OBS-01/02. Implementar incrementalmente sobre contratos existentes e
@@ -115,8 +130,8 @@ envelope completo. Optimizer ainda requer equivalência semântica e benchmark
 comparável; routing requer decisão rastreável e fallback autorizado. Esses
 itens permanecem pendentes.
 
-## Estado de integração AF-ACA-01 (2026-12-01)
+## Estado de integração AF-ACA-01 (2026-12-02)
 
-- **Integrado**: `rehydrate_orchestrator_context()` + verificação de integridade (`rehydrated_context_corrupt`) + `build_prompt_envelope()` em `JournaledOrchestrator` (`inspect_plan`, `observe_result`) e `HierarchicalMemory` para tarefas concluídas (`tasks.completed_older_ids`).
-- **PLANNED**: Adaptive Context Optimizer, otimização linguística PT-BR, benchmarks com tokenizadores oficiais e executor nativo independente.
+- **Integrado localmente**: `rehydrate_orchestrator_context()` + verificação de integridade (`rehydrated_context_corrupt`) + `build_prompt_envelope()` em `JournaledOrchestrator` (`inspect_plan`, `observe_result`) e `HierarchicalMemory` para tarefas concluídas; prefixo estável acompanha o request Native Gateway e a chave de cache correspondente.
+- **Parcial**: Adaptive Context Optimizer tem benchmark reproduzível de bytes, não tokens; cache hint só é emitido com capability provider-specific declarada, e nenhum cache hit foi confirmado. Negociação integral por modalidade, tokenizadores oficiais e otimização PT-BR além da compactação/benchmark disponível permanecem pendentes. `agentflow apl run --native-executor` compõe o gateway API no APL com ferramentas limitadas por grant/scope e prefixo estável; testes de composição CLI/APL, ferramenta, Git Review e gate independente passaram em fixture sintética, sem inferência API externa.
 - Evidência e medição em bytes em `docs/evidence/mp-continuity-dogfood-2026-12-01.md`. `AF-ACA-01` permanece `IN_PROGRESS`.

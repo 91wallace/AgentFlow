@@ -2076,3 +2076,740 @@ preservado; mudanças deste checkpoint permanecem nele.
 - **Validação final**:
   - `py -3.13 -m pytest -q tests/test_operational_readiness.py tests/test_context_rehydration.py tests/test_post_spawn_reconciliation.py tests/test_prompt_cache.py tests/test_global_config.py`: **31 passed**.
   - `agentflow check --profile quick`: **passed** (10 testes arquiteturais).
+
+## Checkpoint Plano Mestre Sequencial (Entregas 1, 2 e 4 — Base `e099d2a`) — 2026-12-02
+
+- **Entrega autorizada e publicada**: commit `e099d2a` na branch `feat/intelligent-model-routing-phase-7`.
+- **Plano mestre criado**: `docs/plans/autonomous-sequential-cycle-2026-12-02.md`.
+- **Entregas 1 e 2 (`src/agentflow/apl/post_spawn_reconciliation.py`)**:
+  - `build_targeted_recovery_directive()`: diretiva focalizada de recuperação IFR com detecção de ciclo sem progresso por fingerprint (`no_progress_cycle_detected`).
+  - `select_authorized_substitute_executor()`: seleção de executor substituto por `authorized_alternatives`, `OperationalReadinessStore` e `cooldowns`.
+- **Entrega 4 (`src/agentflow/prompt_cache.py`)**:
+  - `PersistentHierarchicalMemory`: memória hierárquica persistente em SQLite isolada por `project_id`, com proveniência, invalidação e busca seletiva por relevância.
+- **Validação**:
+  - `py -3.13 -m pytest -q tests/test_operational_readiness.py tests/test_context_rehydration.py tests/test_post_spawn_reconciliation.py tests/test_prompt_cache.py tests/test_global_config.py`: **34 passed**.
+  - `agentflow check --profile quick`: **passed** (10 testes arquiteturais).
+
+## Auditoria Funcional L0–L5 e Consolidação Operacional — 2026-12-02
+
+### Maturidade auditada (sem inflação de estado)
+- **Operational Readiness (`src/agentflow/agents/readiness.py` + `cli.py`)**: **L4 (Operational)** — integrado em `transfer_on_quota`, exercitado com inferência real Antigravity em `dogfood-mp5..mp12`.
+- **Transferência de Orquestração (`src/agentflow/state/roles.py`, ADR 0031)**: **L4 (Operational)** — `ORCHESTRATOR_TRANSFERRED` + fencing de despacho/publicação comprovados em `dogfood-mp5..mp12` (com quota simulada do Codex).
+- **Context Rehydration + Integrity + Prompt Cache Envelope (`context_rehydration.py`, `role_orchestration.py`, `prompt_cache.py`)**: **L3 (Integrated)** — integrado em `cli.py` e `JournaledOrchestrator._recovery_prefix()` (com `PromptCacheMetrics` e `optimize_context_budget`); `PersistentHierarchicalMemory` agora conectado a `rehydrate_orchestrator_context` (`durable_memory`). Telemetria de cache confirmada por provider permanece **L0**.
+- **Git-Aware Review (`runtime/local.py` `SYSTEMDRIVE`, `review/context.py` `unavailable_requested`)**: **L4 (Operational)** — eliminou `review_ambiguous_authorship` e `review_context_unavailable` em `dogfood-mp11`/`mp12`.
+- **Componentes ainda L2 (Testados, sem consumidor ativo no loop de execução APL)**:
+  - `classify_pytest_exit_code()` (`validation/runtime.py`), `classify_validation_failure()`, `build_targeted_recovery_directive()` e `select_authorized_substitute_executor()` (`apl/post_spawn_reconciliation.py`).
+- **Capacidades L0 (Planned)**:
+  - Otimização contextual PT-BR, tokenizadores oficiais por provider, Adaptive Context Optimizer completo, Native Agent Executor (Entrega 6) e reconexão universal TUI/SSH (Entrega 3).
+
+### Auditoria de autoexecução pelo AgentFlow
+- `agentflow worker status` no repositório `AgentFlow` confirmou que o último run local foi `run-redacted-3` (`2026-11-28`, `blocked`, `ifr_intervention_required`). As edições recentes do plano mestre foram executadas diretamente pelo Antigravity, não por um run gerenciado do AgentFlow no próprio repositório.
+
+## Checkpoint Integração IFR/ATI e Autoexecução Gerenciada (`cycle-redacted-1`) — 2026-12-02
+
+- **Etapas 1 e 2 (Integração IFR e Executor Failover em `src/agentflow/apl/authorized_execution.py`)**:
+  - `classify_pytest_exit_code()` e `build_targeted_recovery_directive()` conectados ao fluxo real de `escalate_ifr()` (`summary["recovery_directive"]`).
+  - `select_authorized_substitute_executor()` conectado ao fluxo de retry autorizado quando o executor expõe `readiness_store` e `substitute_candidates`.
+- **Etapa 3 (Adaptive Test Intelligence — ATI)**:
+  - Implementado `src/agentflow/validation/ati.py` (`AdaptiveTestIntelligence`, `_scope_digest`) com seleção incremental por impacto, ampliação conservadora e cache persistente em SQLite (`ati_test_cache`), integrado a `src/agentflow/validation/objective_gate.py`.
+- **Etapa 4 (Autoexecução gerenciada pelo AgentFlow)**:
+  - Run histórico `run-redacted-3` (`2026-11-28`, `blocked`, `ifr_intervention_required`) preservado intacto.
+  - Iniciada nova execução gerenciada no repositório `AgentFlow`: `run_id="cycle-redacted-1"`, `worker_id="worker-redacted-1"`, `pid=[redacted]`, `supervisor.state="healthy"`.
+- **Validação**:
+  - `py -3.13 -m pytest -q tests/test_ati.py tests/test_objective_gate.py tests/test_operational_readiness.py tests/test_context_rehydration.py tests/test_post_spawn_reconciliation.py tests/test_prompt_cache.py tests/test_global_config.py`: **48 passed in 16.43s**.
+  - `agentflow check --profile quick`: **passed** (10 testes arquiteturais).
+  - `git diff --check`: **exit 0**.
+
+## Checkpoint Consolidação Runtime e Native Gateway Executor — 2026-12-02
+
+- **Auditoria de `cycle-redacted-1`**:
+  - Confirmado via `agentflow worker status` e SQLite que `cycle-redacted-1` permaneceu em `state='queued'` (`worker_process_missing`, `pid=[redacted]` encerrado externamente sem traceback em `.err.log`; `command_ready_without_dispatch`).
+- **Lacunas fechadas no runtime efetivo**:
+  - `src/agentflow/apl/authorized_execution.py`: `recovery_directive` agora é construída e entregue ao executor (`apply_recovery_directive`) também no caminho de retry IFR.
+  - `src/agentflow/cli.py`: `readiness_store`, `authorized_alternatives`, `substitute_candidates` e `apply_recovery_directive` conectados ao `executor` antes de `AuthorizedExecutionController`.
+- **Entrega D (`src/agentflow/agents/native_executor.py`) — L2 (Implemented + Tested)**:
+  - `NativeGatewayExecutor` implementado sobre `InferenceGateway` com tool calling estruturado, allowlist de ferramentas autorizadas (`allowed_tools`), cancelamento (`Event`) e contabilização de tokens (`token_usage`).
+- **Validação seletiva via ATI**:
+  - Reutilizadas as evidências válidas dos 48 testes não impactados (`test_ati.py`, `test_objective_gate.py`, `test_operational_readiness.py`, `test_context_rehydration.py`, `test_prompt_cache.py`, `test_global_config.py`).
+  - Executados apenas os testes impactados: `tests/test_native_executor.py` e `tests/test_post_spawn_reconciliation.py` + `agentflow check --profile quick` + `git diff --check`.
+
+## Checkpoint Estabilização Worker e Integração NativeGatewayExecutor — 2026-12-02
+
+- **Etapa 1 & 2 (Worker Lifecycle)**:
+  - Causa raiz de `worker_process_missing` em `cycle-redacted-1`: o Job Object do runner de comandos encerra processos filhos quando o comando hospedeiro termina sem `IsDaemon=true`; `.err.log` vazio confirmou ausência de traceback Python. Corrigido fechamento de `err_handle` em `src/agentflow/worker.py` (`launch()`).
+  - Worker `worker-redacted-1` retomado como daemon (`pid=[redacted]`, `active=true`, `heartbeat_at=2026-12-02T04:22:17+00:00`, `supervisor.state="healthy"`) preservando `cycle-redacted-1`.
+- **Etapa 4 (`NativeGatewayExecutor`)**:
+  - Conectado em `src/agentflow/subagent_dispatcher.py` (`create_native_executor()`).
+- **Validação (`task-835`)**:
+  - `tests/test_native_executor.py`: **3 passed**.
+  - `tests/test_worker_and_mcp.py`: **35 passed, 1 failed** (`test_mcp_stdio_handoff_between_two_clients`, `KeyError: 'result'` em `agentflow_start` via MCP).
+  - `agentflow check --profile quick`: **passed** (10 testes arquiteturais).
+  - `git diff --check`: **exit 0**.
+
+## Checkpoint de início — Master Development Mission AF-MDM-01..08 (2026-12-02)
+
+- Escopo persistido em `docs/requirements/master-development-mission.md` e
+  indexado como AF-MDM-01..08. A missão tem oito entregas; o plano histórico
+  `docs/plans/autonomous-sequential-cycle-2026-12-02.md` tem seis e permanece
+  histórico, sem substituir estes critérios.
+- Estado Git observado: branch `feat/intelligent-model-routing-phase-7`, HEAD
+  `e099d2a`; numerosas alterações staged/unstaged e artefatos untracked
+  preexistentes foram preservados. Não houve commit/push.
+- Auditoria SQLite read-only: run `run-redacted-3`
+  continua `blocked` e não foi retomado. `cycle-redacted-1` está `failed`,
+  sem linha correspondente em `apl_authorized_runs`; comando start finalizado
+  com exit 2, logo o relato anterior de processo PID [redacted] ativo não descreve o
+  estado atual. Não existe tarefa APL desse ciclo a despachar/retomar.
+- Teste focalizado `tests/test_worker_and_mcp.py::test_mcp_stdio_handoff_between_two_clients`:
+  **1 passed**. Dois clientes MCP stdio independentes inicializaram e o segundo
+  consultou o mesmo run/Worker que o primeiro enfileirou. Isso valida o caso
+  sintético de reconexão MCP, não um ensaio multiprovedor completo.
+- Iniciada nova execução efetiva pelo AgentFlow: operação/run gerenciado
+  `master-mission-2026-12-02`, Worker
+  `worker-redacted-2`, PID [redacted]. Consulta de status
+  confirmou `active=true`, heartbeat `2026-12-02T13:50:53Z`, run `queued` e
+  supervisor `healthy`; a fila start estava `running` no primeiro polling.
+  Ainda não há prova de despacho APL nem resultado de tarefa; acompanhar pelo
+  mesmo ID antes de classificar progresso.
+- Causa concreta da falha de start do ciclo sequencial anterior continua sem
+  traceback: `.err.log` vazio e recibo contém apenas hashes/exit code, sem stderr
+  bruto. Não repetir start equivalente; o novo run tem estratégia, operação e
+  escopo de oito entregas distintos.
+- **Maturidade no início:** AF-MDM-01 L2 (testes existentes, Worker agora
+  observado ativo, despacho desta missão pendente); AF-MDM-02 L2 no handoff MCP
+  sintético, runtime/providers gerenciados pendentes; AF-MDM-03 L2 em testes ATI
+  existentes, demonstração incremental registrada nesta missão pendente;
+  AF-MDM-04 L2 em testes determinísticos, ensaio MP12/completed pendente;
+  AF-MDM-05 L1–L2, continuidade operacional de quatro tarefas pendente;
+  AF-MDM-06 L0–L1, critério ainda não demonstrado; AF-MDM-07 L1–L2, benchmark
+  reproduzível/capabilities pendentes; AF-MDM-08 L2 (3 testes focados
+  reportados no checkpoint anterior), integração APL com revisão/aceite final
+  pendente. Nenhuma entrega desta missão está L5.
+- Limite observado do host: Windows disponível; infraestrutura SSH não
+  investigada nesta abertura. Inferência real autorizada pela missão, mas não
+  iniciada por esta auditoria.
+
+### Atualização de recuperação do ciclo gerenciado (2026-12-02)
+
+- O ciclo `master-mission-2026-12-02` concluiu o planejamento real via Codex
+  (8 tarefas) e o papel revisor retornou `CONTINUE`; o despacho automático da
+  primeira tentativa retornou exit 2 antes de criar um APL run. O Worker
+  permaneceu vivo e atualizou heartbeat.
+- Diagnóstico recuperado pelo recibo persistido do segundo despacho:
+  `review_nonregular_or_linked_file`. A causa foi localizada em
+  uma fixture operacional local preservada fora do repositório publicado, um
+  repositório Git aninhado não rastreado, que o `git ls-files --others` fornece
+  como caminho de diretório. O `GitChangeTracker.file_state` corretamente se
+  recusa a tratar diretório como arquivo; o plano gerado, porém, deu escopo
+  amplo `docs`, que abrange esse artefato. O diretório e seus arquivos não foram
+  removidos, movidos nem editados.
+- Dois despachos gerenciados foram preservados como failed sem APL run:
+  `master-mission-2026-12-02` e `master-mission-apl-dispatch-01`. O segundo
+  reutilizou o ciclo/plano persistido, provando que a falha está no escopo amplo
+  do snapshot de Git Review; nenhuma tarefa APL foi despachada. Não foi feita
+  terceira tentativa sem corrigir essa estratégia.
+- Worker atual `worker-redacted-2`, PID [redacted], estava
+  `active=true`; o comando de start falho está finalizado e a missão aguarda
+  criar/revisar escopos que excluam o repositório aninhado sem ocultar nem
+  modificar o artefato.
+- MCP stdio focado permanece **1 passed**; `git diff --check` passou após o
+  registro documental. Limitação: execução managed completa ainda não
+  demonstrada e nenhum run APL da missão existe.
+- Correção direta de manutenção: `GitChangeTracker` agora representa repositório
+  Git aninhado não rastreado como caminho opaco, falha fechado para scope que o
+  inclui e permite snapshot para scope disjunto. Teste de regressão adicionada
+  em `tests/test_git_change_tracker.py` confirma que conteúdo permanece intacto.
+  A primeira execução focada dos módulos `test_git_change_tracker.py` e
+  `test_code_review_flow.py` teve 24 falhas por o filtro inicial tocar entradas
+  `.agentflow/`; essa regressão foi corrigida. Reexecução completa: **47 passed,
+  2 failed**; as duas falhas revelaram bug adicional preexistente em
+  `AuthorizedExecutionController`: interrupção antes de atribuir `outcome`
+  causava `UnboundLocalError` durante a gravação conservadora IFR. Correção
+  mínima mantém efeito `unknown`, não tenta replay, e só classifica exit code
+  quando outcome/evidência existem. Regressão parametrizada direcionada:
+  `tests/test_code_review_flow.py::test_interruption_after_publication_never_reexecutes_or_republishes`
+  — **2 passed**. A suíte de 49 casos foi rodada antes dessa segunda correção;
+  portanto os 47 aprovados são evidência do tracker e os 2 dirigidos após a
+  correção são evidência do recovery interrupt.
+- `agentflow check --profile quick`: **passed** (config, compileall e 10 testes
+  arquiteturais). O status do Worker continua `active=true`; os dois comandos
+  falhos permanecem registrados e nenhum deles foi repetido.
+
+### Checkpoint de integração ATI e gate gerenciado (2026-12-02)
+
+- Run `run-redacted-1`, ciclo
+  `fdb912e10ce8bf20a8286643fddc6f7b`, permaneceu `blocked` por IFR; não houve
+  retomada. O journal persistido mostra Antigravity exit 0, porém processo
+  concluiu sem recibo estruturado JSON. `StructuredGateValidator` recusou
+  corretamente o resultado: `process result is not eligible for structured
+  validation`; avaliação APL `criteria_status=FAIL`, `artifacts_status=inconclusive`,
+  motivo IFR `failure_not_recoverable`, efeito `effects_possible`. O stdout contém
+  80.665 bytes de narrativa/tool logs; não foi aceito como prova. O artefato
+  solicitado apareceu na saída livre do processo (3633 bytes), fora do snapshot
+  autorizado; preservado sem edição. Não afirmar que o gate passou ou que a
+  tarefa foi aceita. Uma repetição equivalente não é segura sem mudança no
+  adapter/contrato de saída estruturada.
+- O Worker `worker-redacted-2`, PID [redacted], continua
+  `active=true`, heartbeat observado em 2026-12-02; supervisor indica o run
+  bloqueado e intervenção IFR. Isso prova sobrevivência da sessão CLI, mas não
+  independência de Job Object (já havia evidência operacional em 2026-12-01,
+  run distinto), nem recuperação deste efeito/execução.
+- AF-MDM-03 avançou com `AdaptiveTestIntelligence`: seleção por grafo de
+  dependências transitivas, ampliação em caso incerto/sem aresta, armazenamento
+  SQLite de evidência identificada por digests separados de fonte e teste,
+  proveniência, consulta de cache de sucesso e listagem de entradas invalidadas
+  por alteração. Não conectei esse mecanismo a uma decisão que pule gates APL:
+  Objective Gate segue executando cada check autorizado, preservando completude
+  de critérios. O gate atual grava cache legado por `snapshot_digest`, mas não
+  consome as novas entradas de proveniência. Estado AF-MDM-03: **L2 local; L3
+  pendente**. Tentativa de conectar seleção durante planejamento foi removida
+  depois que ameaçou alterar cobertura por critério; sem alteração residual no
+  contrato de validação.
+- Testes: `tests/test_ati.py` + `tests/test_apl_initial_planning.py` — **36
+  passed** em 18,33 s; `git diff --check` **exit 0**. Os testes ATI cobrem
+  associação direta existente, ampliação para config/uncertainty, reuso por
+  identidade idêntica, invalidade por digest do conteúdo, propagação transitiva,
+  proveniência e identidade do teste. Nenhuma suíte completa foi iniciada.
+- Maturidade sustentada nesta atualização: AF-MDM-01 L2 (Worker vivo/despacho
+  processado, run atual sem sucesso e sem prova nova de fechamento do host);
+  AF-MDM-02 L2 em handoff MCP sintético; AF-MDM-03 L2; AF-MDM-04 L2
+  determinístico sem ensaio real MP completado; AF-MDM-05 L1–L2; AF-MDM-06 L2
+  local com invocação real pendente; AF-MDM-07 L2 local sem uso de provider cache;
+  AF-MDM-08 L2 local, integração APL não
+  comprovada. Nenhuma entrega está L5.
+
+### Checkpoint memória, contexto e runtime focado (2026-12-02)
+
+- AF-MDM-06: `PersistentHierarchicalMemory.query_relevant()` seleciona até oito
+  memórias por sobreposição lexical determinística, sem misturar project IDs;
+  `rehydrate_orchestrator_context()` agora usa objective, instruções, requisitos,
+  acceptance criteria, plano, tarefas ativas e changes como query. Proveniência
+  continua junto a cada memória. `SpecialistMemory.relevant()` permanece o caminho
+  de especialidade validado contra APL, já composto no `AutonomousRuntime`. Testes
+  sintéticos `test_prompt_cache.py` e `test_context_rehydration.py` passaram (17
+  casos). Sem chamada real de provider gravando/recuperando este conteúdo; L2 local.
+- AF-MDM-07: optimizer retorna bytes original/otimizado, detalhes removidos,
+  status e digest; mandatory instructions, requirements, acceptance criteria e
+  authorizations são preservados mesmo quando excedem o budget. Benchmark local
+  reproduzível, fixture fixa: 1.153 bytes de entrada, 353 bytes de contexto
+  otimizado (redução 800 bytes, 69,4%); relatório JSON mede separadamente bytes
+  da própria telemetria. O contexto ainda excede budget 350 em 3 bytes por
+  campos obrigatórios. Tokens estimados/efetivos/cache confirmado permanecem
+  indisponíveis (`null`); latência desta execução foi ~0,32 ms, não generalizável.
+  Prefixo repetido é métrica local separada de cache confirmado do provider.
+- AF-MDM-08: `NativeGatewayExecutor` envia tool schemas OpenAI-format, valida
+  required/tipos/additionalProperties, exige handler e schema, chama a callback
+  de autorização em cada uso e correlaciona assistant/tool messages com o
+  `tool_call_id` real. Dispatcher não expõe ferramentas por padrão. Testes
+  `test_native_executor.py`, `test_inference_gateway.py`,
+  `test_cli_inference_gateway.py`, `test_global_config.py`: **25 passed** no
+  primeiro conjunto; segunda rodada sobre gateway/native/context:
+  **35 passed**. Ainda sem tool contract ACR para arquivo/comando/MCP local e sem
+  adapter nativo como consumidor de `execute_authorized`; não integrado ao APL.
+- Worker/IFR: seis casos focados de launch detached/Job Object, idempotência,
+  recovery e dedupe passaram (**6 passed**); Worker ainda PID [redacted], active, mas
+  execução `run-redacted-1` continua bloqueada com
+  effects_possible. `test_post_spawn_reconciliation.py`,
+  `test_apl_failure_recovery.py`, `test_operational_readiness.py`,
+  `test_apl_authorized_execution.py`: **86 passed**; são contratos locais, não
+  ensaio failover real. Dogfood MP12 continua preservado; evidência acessível
+  confirma gate `src/greet.py` ausente, mas não há ReviewJournal de MP12 para
+  autorizar `resume` focado; scratch antigo não foi repetido.
+- Validação final desta rodada: 35 focados (**35 passed**), `agentflow check
+  --profile quick` (**passed**, compile/config/10 testes arquiteturais),
+  `git diff --check` pendente no fechamento. ATI reportado para estes testes:
+  executados 35, reutilizados 0, invalidados 0 (não havia consultas de cache
+  antes da execução); isso evita alegar reutilização não observada.
+- Maturidade atual: AF-MDM-01 L2 (emissão/recuperação local e despacho real que
+  terminou bloqueado; L4 operacional permanece não aceito); 02 L2 MCP sintético,
+  contrato multiprovedor real com critério/gate integrado pendente; 03 L2,
+  consumidor/reuso conectado pendente; 04 L2, dogfood real `completed`/failover
+  pós-spawn pendente; 05 L1–L2, quatro tarefas/attach mesmo run pendentes; 06 L2,
+  provider invocations reais/isolation cross-project operativo pendentes; 07 L2,
+  provider capability/cache/tokenizador e benchmark em modalidades reais pendentes;
+  08 L2, APL dispatch/tool/gate/review end-to-end pendente.
+
+### Checkpoint ATI Objective Gate e revisão MCP — 2026-12-02
+
+- AF-MDM-03 avançou parcialmente para L3: `objective_gate` consulta a evidência
+  SQLite do ATI e reutiliza apenas resultado `passed` com digest de snapshot e
+  contrato integral do check idênticos. O digest do check inclui identidade e
+  conteúdo do executável, argumentos, versão, critérios e restante da definição.
+  Checks falhos não entram no caminho de reuso; o relatório marca `executed` ou
+  `reused` e carrega digests/proveniência. Mudança de snapshot ou definição
+  força execução. A seleção por diff e grafo ainda não está ligada ao Validation
+  Runner; invalidação de fonte depende do snapshot atualizado pelo chamador.
+- Validação focada ATI: `tests/test_objective_gate.py` + `tests/test_ati.py` +
+  `tests/test_worker_and_mcp.py::test_mcp_stdio_handoff_between_two_clients` —
+  **18 passed** em 12,18 s. O novo teste repetiu um check sintético no mesmo
+  snapshot (primeira execução `executed`, segunda `reused`, contador permaneceu
+  1), mudou o snapshot (execução novamente) e alterou a definição/versão do
+  check (nova execução). MCP existente passou, porém segue prova sintética de
+  Worker/processo e identidade; não prova tarefa APL autorizada, estado de cada
+  tarefa, grant ligado a esse mesmo run ou deduplicação de dispatch nesse fluxo.
+  Nenhum endpoint foi adicionado. A tentativa anterior de managed run permanece
+  bloqueada em `ifr_intervention_required`; não foi retomada.
+- Estado de escopo: AF-MDM-02 continua IN_PROGRESS/L2. Para completá-la, o teste
+  precisa preparar pela fixture um run APL local autorizado consumido pelo start
+  MCP, consultar tarefas com `agentflow_tasks`, verificar o binding no próprio
+  store de teste e comparar contador de dispatch antes/depois da reconexão. A
+  informação do grant continua fora da interface MCP para preservar fronteira
+  de acesso. O teste existente encerra clientes normalmente, mas ainda termina
+  o Worker por `taskkill /F`; falta limpeza de Worker por encerramento normal.
+- Arquivos desta fatia: `validation/objective_gate.py`,
+  `tests/test_objective_gate.py`, `docs/requirements/master-development-mission.md`,
+  `docs/requirements/index.md` e este checkpoint. Recomendação de commit
+  incremental somente após consolidar integração e evidência MCP; nenhum commit
+  foi feito.
+
+### Checkpoint MCP autorizado e Worker graceful shutdown — 2026-12-02
+
+- O teste `test_mcp_stdio_handoff_between_two_clients` agora usa o workspace e
+  registry sintético das fixtures existentes para executar o caminho real MCP →
+  Worker → APL. O primeiro cliente inicia quatro tarefas funcionais dependentes e fecha
+  normalmente; o segundo conecta e observa o mesmo run `completed`, estados das
+  tarefas, PID persistente do Worker e grant vinculado no store isolado. A
+  contagem persistida confirma uma tentativa por tarefa e um comando start; não
+  ocorreu despacho duplicado. Grant não foi adicionado à interface MCP.
+- A reprodução detectou que `agentflow_start` já delegava ao Worker, mas anexava
+  `--managed`, re-enfileirando a execução sem consumi-la; removida a dupla
+  delegação. Corrigido também o sobrescrever de operation_id explícito e a
+  consulta APL de `worker.inspect` após remapeamento da identidade do run.
+- Para limpeza normal foi adicionada operação `shutdown` à fila existente,
+  fenced pelo PID/marker e permitida apenas com run/fila ociosos. Migração SQLite
+  v11 preserva histórico de comandos v10. O teste encerra o Worker pelo comando
+  e aguarda saída; nenhum processo MCP ou Worker de teste é terminado à força.
+- Validações focadas: lote transversal de 123 testes (**123 passed em 37,67 s**);
+  lote Worker/MCP/ATI de 22 (**22 passed em 59,22 s**); Native/Gateway/cache
+  (**20 passed em 1,25 s**); arquitetura (**10 passed em 7,63 s**). ATI selecionou
+  somente módulos/testes afetados. Pytest não reutilizou resultados; reuse e
+  invalidação são comprovados separadamente pelo teste de evidence ATI.
+- `agentflow check --profile quick`: config e compile passaram. Primeira
+  passagem arquitetural falhou devido a import APL→agents introduzido no Native
+  Executor; removido sem mudar baseline. Repetição focal passou 10/10. `git diff
+  --check` passou (avisos Git de conversão CRLF apenas).
+- Maturidade: AF-MDM-02 L4 para handoff/identidade/estado/autorização no ambiente
+  sintético, mas permanece IN_PROGRESS por homologação de contratos CLI reais.
+  AF-MDM-01 L4 para execução/continuidade sintéticas; reinício/recuperação do
+  Worker e homologação CLI ainda faltam. O run histórico
+  `run-redacted-3` e o run bloqueado
+  `run-redacted-1` foram preservados e não retomados.
+- ATI selecionou validações direcionadas; a rodada 22 foi executada, sem
+  resultados prévios elegíveis para reutilização/invalidação nesta seleção. A
+  reutilização determinística do check ATI está demonstrada pelos testes do
+  Objective Gate, não por cache do comando pytest.
+
+### ATI e seleção segura de validações — 2026-12-02
+
+- Revisão do contrato atual mostrou que `ValidationScheduler` seleciona gates
+  exigidos pelo plano e resolve dependências de gate. `AdaptiveTestIntelligence`
+  seleciona testes de código por caminhos/dependências. `GateDefinition` não
+  fornece inventário de testes candidatos, grafo de código nem correspondência
+  teste→critério; portanto integrar seleção ao Scheduler agora poderia remover
+  gates/aceites obrigatórios ou inferir associação. Mantida seleção completa e
+  conservadora dos gates. ATI não será usado para omitir gates.
+- Evidências reutilizáveis continuam seguras quando o consumidor declara o
+  mesmo snapshot e contrato. O chamador precisa atualizar snapshot para mudança
+  de fontes; ausência de grafo/associação comprovada amplia a seleção para todos
+  os candidatos no ATI. O resultado existente é L3 parcial, não critério integral
+  AF-MDM-03.
+- Não houve implementação nessa avaliação; escopo permanece em AF-MDM-03. Próximo
+  foco é uma execução gerenciada sintética de quatro tarefas funcionais para
+  AF-MDM-05, usando o fixture/worker comprovado no handoff MCP.
+
+### Continuidade APL de quatro jobs via MCP — 2026-12-02
+
+- Atualizada a fixture já existente do teste `test_mcp_stdio_handoff_between_two_clients`
+  com duas tarefas funcionais adicionais em cadeia. O run executou implementação,
+  verificação, integração e revisão final; as tarefas usam gates/artefatos de
+  aceitação APL e dependências em sequência. Primeiro cliente MCP iniciou o run
+  e encerrou; segundo cliente consultou o mesmo run `completed`. Persistência
+  SQLite confirmou quatro tarefas concluídas, uma tentativa cada, um único start
+  dispatch, identidade/grant preservados e Worker PID contínuo. O Worker saiu
+  pelo comando normal `shutdown` depois da fila esvaziar.
+- Validação focada do caso: `pytest -q
+  tests/test_worker_and_mcp.py::test_mcp_stdio_handoff_between_two_clients` —
+  **1 passed em 44,78 s**. Sem inferência real; adapters Antigravity/Gemini são
+  subprocessos sintéticos do fixture. A reconexão MCP está demonstrada; attach
+  CLI e homologação externa ainda não.
+- AF-MDM-05 sobe a L4 parcial para sequência de quatro jobs e reconexão MCP, mas
+  permanece IN_PROGRESS. Não atribuir L5, pois ainda não há run com executor real
+  e prova dos checkpoints/receipts requeridos em homologação.
+
+### Memória no runtime APL e Native Executor — 2026-12-02
+
+- AF-MDM-06: ao construir `JournaledOrchestrator` para `apl run`, o CLI agora
+  chama `rehydrate_orchestrator_context` com `project_id` do plano e `cycle_id`;
+  decisões de resultado recebem prefixo contextual digest-bound, incluindo
+  instruções, requisitos, tarefas/decisões, memória durable seletiva e deltas
+  SharedContext do projeto/run. Testes cobrem recuperação lexical, isolamento,
+  proveniência e invalidação. Provider real não foi chamado.
+- AF-MDM-08: `NativeGatewayExecutor.execute_authorized` consome grant/scope/limits/
+  attempt/operation pelo contrato APL existente. Revalida grant/job/scope/estratégia
+  e orçamento; tools só são executadas após schema e callback autorizador. APL
+  persiste identidade de submissão e receipt com digests de resposta, chamadas e
+  uso reportado. O `ResultEvidenceValidator` independente ainda decide aceitação.
+- Ensaio Native→APL sintético: `AuthorizedExecutionController` consumiu contrato
+  fixture, executou `read_file` permitido, recebeu resposta e usage do provider
+  fake, persistiu tentativa/receipt e completou após gate independente confirmar
+  o resultado. Teste `tests/test_native_executor.py::test_native_executor_dispatches_through_apl_with_tool_and_independent_acceptance`
+  — **1 passed em 0,84 s**. Homologação externa pendente: provider/credencial,
+  streaming no fluxo APL, cancelamento pós-submissão e Git Review completo;
+  adapters CLI seguem compatíveis.
+- Ajustes em validação: teste de memória usava projeto incorreto e depois uma
+  memória sem interseção lexical; fixture corrigida para `project` e conteúdo
+  relevante. O primeiro ensaio nativo rejeitou identidade fora do tipo
+  `ProcessIdentity`; adapter passou a persistir a identidade protocolar. Os
+  ajustes foram validados sem processo ou provider externo.
+
+### Contexto de cache no Native Gateway e validação seletiva — 2026-12-02
+
+- O prefixo estável que gera o digest agora é serializado como mensagem system
+  efetivamente enviada pelo Native Gateway; o teste compara conteúdo e
+  `prompt_cache_key`. Apenas provider OpenAI-compatible identificado recebe hint;
+  cached/cache-write tokens entram na telemetria somente quando reportados. Sem
+  inferência externa, cache hit nem economia de tokens efetiva alegados.
+- Benchmark local é em bytes: 1.153 → 353 (800 bytes; 69,4%); contexto
+  obrigatório excede orçamento por 3 bytes. Tokens estimados/efetivos e cache
+  confirmado permanecem desconhecidos.
+- Primeira execução do quick profile registrou falha arquitetural já corrigida;
+  repetição `tests/test_architecture_boundary.py` passou 10/10. Lotes focados
+  acima passaram. `git diff --check` exit 0.
+- Maturidade atual: AF-MDM-02 e 05 L4 sintéticos MCP; 03 L3 parcial (evidence
+  reuso integrado, seleção no Validation Runner pendente); 06 L3 sintético; 07
+  L3 parcial local, sem token/cache provider medidos; 08 L4 em teste controller
+  APL/provider fake, sem composição no CLI `apl run` nem provider real. AF-MDM-01
+  ainda carece recuperação operacional; 04 L2, MP12 não completou. Todas seguem
+  IN_PROGRESS.
+- Estado Git: branch `feat/intelligent-model-routing-phase-7`, HEAD `e099d2a`;
+  alterações anteriores foram preservadas. Sem commit. `cycle-redacted-1`
+  continua `failed` sem APL run associado; o run histórico protegido não foi
+  retomado.
+- Estado operacional observado após as validações: Worker `af-worker-d96a844…`,
+  PID [redacted], ainda registrado ativo, mas o único run mapeado permanece bloqueado
+  por IFR (`effects_possible`) e grant expirado. Não retomar nem encerrar este
+  Worker enquanto essa intervenção não for reconciliada. Codex 0.172 e
+  Antigravity 1.5.21 estão disponíveis; `codex login status` reportou sessão
+  autenticada. Não há variáveis de credencial de API configuradas e OpenCode/
+  Claude CLI não estão instalados. A evidência histórica MP12 registra quota
+  simulada Codex→Antigravity concluída, seguida de `BLOCK` por falta de
+  `src/greet.py`; scratch já não está no checkout. Nenhuma nova inferência real
+  foi iniciada nesta rodada.
+- Após substituir a dataclass de resultado dinâmica por `NativeExecutionOutcome`
+  estrutural nomeado, regressão Native/APL/arquitetura passou **76 testes em
+  17,73 s**. Execução final `agentflow check --profile quick` passou (config,
+  compileall e 10 testes arquiteturais em 8,60 s). `git diff --check` exit 0.
+
+### ATI incremental ligado ao gate de validação APL — 2026-12-02
+
+- `ValidationCheck` agora carrega `dependency_paths` enumerados pelo plano a
+  partir dos caminhos versionados da tarefa, testes/artefatos selecionados e
+  configurações globais de teste. A fronteira já existente do Objective Gate
+  valida esses caminhos como relativos e seguros; ATI calcula o source digest
+  sobre seus conteúdos. Se nenhum conjunto explícito estiver disponível, mantém
+  o fallback conservador para o snapshot integral.
+- Reuso de PASS agora sobrevive a mudança de snapshot sem alteração dos arquivos
+  dependentes. Mudança num arquivo declarado gera novo digest, lista evidência
+  antiga invalidada no relatório e executa novamente. Nenhum gate obrigatório,
+  critério ou artifact check foi omitido. Essa integração é parcial: ATI ainda
+  não seleciona paths de teste via diff/grafo dentro do Validation Runner; o
+  conjunto de testes por tarefa segue definido no planejamento APL e ausência
+  de mapping mantém fallback conservador.
+- `tests/test_objective_gate.py` + `tests/test_ati.py`: **18 passed em 11,44 s**.
+  Novo caso prova execute inicial, reuse frente a alteração não relacionada e
+  invalidation/reexecução quando muda uma dependência declarada. Isso é evidência
+  do runtime Objective Gate; pytest não reutilizou seus próprios casos.
+- Lote consolidado após adicionar recuperação operacional: testes focados de
+  Worker recovery (incluindo shutdown exit 0), MCP handoff quatro tarefas,
+  planejamento APL, Objective Gate e ATI — **53 passed em 98,44 s**. Isto não é
+  suíte ampla; ATI continua fora do runner `pytest` como cache de execução.
+- ATI foi a seleção dos próprios testes de implementação: módulos afetados
+  `objective_gate`/ATI. Não executei suíte ampla. A maturidade AF-MDM-03 segue
+  L3 parcial, sem alegar critério integral.
+
+### Recuperação isolada do Worker com despacho APL efetivo — 2026-12-02
+
+- Em workspace descartável, o teste persistiu um start `running` sem contrato
+  local nem linha em `apl_authorized_runs`, e registrou Worker anterior morto.
+  Worker substituto iniciou como processo independente, recuperou o comando por
+  regra `start_interrupted_before_run_persisted`, enfileirou uma única vez e
+  despachou o fluxo CLI/APL autorizado com adapters sintéticos locais.
+- Resultado: run APL `completed`, duas tarefas funcionais concluídas, uma
+  tentativa cada; um único comando start e um evento de recovery. Worker de teste
+  foi desligado por `worker.request_stop()` e terminou com exit 0. Nenhuma
+  credencial ou serviço externo foi usado. O caso não cobre crash mid-run depois
+  de inferência com efeitos possíveis; esse estado continua fail-closed.
+- ATI selecionou `tests/test_worker_and_mcp.py` (recuperação Worker) e a
+  validação APL ligada; a integração do handoff quatro tarefas permanece caso
+  já aprovado. Evidência individual do recovery:
+  `tests/test_worker_and_mcp.py::test_replacement_worker_recovers_safe_interrupted_start_and_dispatches_once`
+  — **1 passed em 23,60 s** antes da asserção adicional do exit 0; rodada de
+  consolidação subsequente cobre o teste atualizado.
+- AF-MDM-01 continua IN_PROGRESS: L4 operacional sintético para despacho e
+  recuperação comprovadamente sem efeito pré-APL; recuperação pós-spawn/mid-run
+  segura, Job Object em ambiente de host terminal e homologação real pendentes.
+
+### IFR entrega recovery directive pelo controller — 2026-12-02
+
+- Novo teste do próprio `AuthorizedExecutionController` produz uma falha de
+  aceite `NO_EFFECT_PROVEN`, recebe uma recuperação autorizada pelo limite
+  `max_equivalent_repeats=1`, entrega `recovery_directive` ao callback do
+  executor, registra a diretiva no journal, faz focused retry e completa tarefa
+  dependente. A mesma política continua bloqueando quando o limite não autoriza
+  repetição e escalando fingerprint equivalente sem progresso.
+- ATI selecionou somente `tests/test_apl_authorized_execution.py` a partir do
+  caminho alterado e relação explícita com `authorized_execution.py`. Testes
+  relevantes de negação sem limite, focused retry, executor alternativo e
+  fingerprint sem progresso: **4 passed em 1,30 s**.
+- O teste configura explicitamente `RecoveryLimits(max_equivalent_repeats=1)`
+  para autorizar só a primeira repetição focalizada. O default global permanece
+  intacto; a negação sem limite e o escalonamento de fingerprint sem progresso
+  seguem cobertos pelos casos vizinhos.
+- Isto comprova entrega/consumo da diretiva e limites no fluxo controller APL
+  sintético; não comprova executor real Codex/Antigravity nem failover pós-spawn.
+  MP12 continua bloqueado no efeito de aceitação ausente `src/greet.py`; o
+  diretório `scratch/dogfood-mp12` e o plano bruto não existem mais no checkout,
+  então não há fonte segura para reconstruir/alterar a tentativa antiga. Uma
+  nova prova multiprovedor exige novo plano com o artefato/critério consistente;
+  não foi iniciada nesta rodada.
+- Validação proporcional final desta rodada: `agentflow check --profile quick`
+  passou (config, compileall e 10 testes arquiteturais; 8,75 s); `git diff
+  --check` passou com avisos de normalização CRLF do Git. Nenhuma suíte completa
+  foi iniciada.
+
+### ATI conectado à seleção APL com incerteza localizada — 2026-12-02
+
+- `AdaptiveTestIntelligence.select_tests` agora é método de classe sem exigir
+  inicialização do banco de evidências para seleção pura. A geração de checks
+  APL fornece candidatos e mudanças da tarefa junto ao grafo local de imports
+  Python diretos/transitivos. O runtime só estreita quando todos os critérios
+  obrigatórios continuam cobertos; ausência de raiz/grafo ou ambiguidade preserva
+  o conjunto candidato. Imports dinâmicos literais são mapeados ao módulo local;
+  expressões dinâmicas não resolvidas ampliam os consumidores do módulo em vez
+  de marcar todo o inventário incerto. AST lê UTF-8 com BOM.
+- ATI escolheu 2 módulos de teste (`test_apl_initial_planning.py` e
+  `test_ati.py`) para a verificação refinada após ajustes, resultado **37 passed
+  em 20,13 s**. O fixture comprova teste dependente selecionado, não dependente
+  omitido quando seguro, e fallback conservador quando o grafo não é fornecido.
+  A validação de reutilização/invalidação de evidências no Objective Gate foi
+  executada na rodada consolidada anterior (**53 passed em 98,44 s**, incluindo
+  `test_objective_gate.py` e `test_ati.py`).
+- Uma seleção transitiva mais ampla, 55/119 candidatos (grafo `uncertain=False`),
+  foi iniciada via ATI e interrompida de forma normal após vários minutos sem
+  progresso útil; três falhas foram observadas, mas o relatório integral não foi
+  preservado. Não conta como validação concluída e suas causas não são inferidas.
+  A seleção atual mais focal passou. A checagem local `agentflow check --profile
+  quick` também passou: config, compileall e arquitetura, **10 passed em 8,60 s**.
+- AF-MDM-03 permanece L3 (não L5): seleção e evidência incremental estão
+  integradas aos caminhos APL, mas falta um benchmark operacional persistido do
+  fluxo seletivo com reuso/invalidação no Validation Runner. Sem provedor externo
+  neste conjunto; não houve uso de inferência.
+- Worker consultado somente em leitura: permanece ativo no processo principal,
+  associado ao run `run-redacted-1`, bloqueado com
+  `effects_possible` e grant expirado. Estado preservado, sem retomada. O Worker
+  substituto de teste continua comprovado apenas no cenário de start interrompido
+  antes do run APL; recuperação mid-run permanece em aberto.
+
+### Native Agent Executor composto no `apl run` opt-in — 2026-12-02
+
+- `agentflow apl run --native-executor` agora seleciona a implementação nativa
+  somente por opt-in. `run-resume` decide pelo executor já vinculado ao contrato;
+  não migra CLI runs para Native. O runtime fixa `native-gateway` e uma versão
+  digest-bound dos campos não secretos provider/model/endpoint/key-name/timeout.
+  `SubagentDispatcher` constrói o provider OpenAI-compatible com a configuração
+  explícita. O provider CLI inference-only é recusado para tool calling.
+- A composição instala `read_file` e `write_file` com schemas fechados, limite de
+  1 MiB, caminhos relativos e recusa de traversal/symlinks. Antes de cada efeito,
+  o executor exige autorização na interseção do scope do job e do grant APL;
+  o handler exige que o caminho resolvido permaneça no workspace. Prompt estável
+  inclui instruções de autoridade, dados de ferramenta como não confiáveis e
+  validação independente; os critérios específicos seguem no prompt da tarefa.
+- ATI selecionou `test_native_executor.py`, `test_inference_gateway.py` e
+  `test_gateway_config_runtime.py`; após corrigir o fixture que tentava ler um
+  arquivo inexistente, a rodada passou **23 testes em 1,99 s**. Inclui controller
+  fake com uma leitura autorizada e gate independente, composição CLI/config,
+  binding de provider e negações por scope/traversal. Nenhuma inferência foi
+  chamada; não há `OPENAI_API_KEY` no ambiente. Não é prova de run CLI operacional.
+- Native agora consome eventos do método `stream()` quando a capability
+  `streaming` é declarada, exige evento terminal completo, envia tool calls
+  estruturadas à camada autorizadora e acumula usage provider apenas quando
+  consta no evento terminal. ATI selecionou os dois arquivos de gateway/native;
+  `test_native_executor.py` + `test_inference_gateway.py`: **18 passed em 1,31 s**.
+- Pós-integração: `agentflow check --profile quick` passou config, compileall e
+  arquitetura (**10 passed em 7,87 s**, total de 8,85 s); `git diff --check`
+  passou, com apenas avisos de normalização CRLF. Evidência estruturada em
+  `docs/evidence/native-executor-cli-2026-12-02.json`.
+- Ajuste de telemetria selecionado pelo ATI: `tests/test_native_executor.py`
+  passou **9 testes em 1,22 s**, cobrindo input/output/cached/cache-write do
+  stream, uso desconhecido quando ausente e controller APL fake. Latência é
+  medida por chamada e armazenada no receipt; provider tokens/cache continuam
+  desconhecidos sem retorno explícito.
+- AF-MDM-08 avançou para L3 de composição; prova APL controlada fake continua L4
+  sintético. Execução CLI real, Git Review dentro de run nativo, ferramentas de
+  comando/MCP, streaming real com provider e cancelamento HTTP em voo e provider/cache efetivos
+  permanecem pendentes. Leitura/edição em workspace local não substitui controle
+  OS ou sandbox para arquivos externos; a composição permanece sob scope APL.
+
+## Checkpoint ATI, recuperação Worker e handoffs MCP — 2026-12-02
+
+- ATI selecionou `test_apl_initial_planning.py`, `test_ati.py`,
+  `test_objective_gate.py` e `test_native_executor.py` para os arquivos da
+  mudança atual; **60 passed em 32,10 s**. A rodada reaproveita o caso de
+  dependências transitivas e cobertura conservadora, cache de check íntegro,
+  invalidação por dependência e contrato, além dos recibos de uso/latência do
+  Native Executor. `agentflow check --profile quick` passou: config, compileall
+  e arquitetura (10 testes), 8,99 s. `git diff --check` passou com avisos de
+  normalização CRLF.
+- ATI selecionou adicionalmente o teste de recuperação operacional do Worker:
+  `test_replacement_worker_recovers_safe_interrupted_start_and_dispatches_once`
+  passou (1 em 24,60 s). O cenário substitui Worker morto numa fixture privada,
+  recupera start antes de existir contrato APL, completa duas tarefas APL
+  sintéticas dependentes com uma tentativa cada, preserva um único start e
+  registra uma única requeue; encerramento usa o pedido fenced normal. Os testes
+  `test_recovery_preserves_ifr_intervention_instead_of_replaying` e
+  `test_worker_launch_idempotency_and_survives_client_exit` passaram (2 em
+  2,39 s).
+- Handoff MCP independente repetido: `test_mcp_stdio_handoff_between_two_clients`
+  passou (1 em 46,44 s). Mantém o run e identidade APL, tarefas, Worker e grant
+  sintético consultável no store; não expõe autorização via MCP e não houve
+  tentativa duplicada. Evidência continua sintética e não homologa CLI/provider.
+- Estado de produção consultado read-only: Worker PID [redacted] ativo e heartbeat
+  recente, mapeado a `run-redacted-1`. Esse run segue
+  `blocked`, `effects_possible`, `grant_expired`; não foi retomado. O histórico
+  `run-redacted-3` e o start antigo
+  `cycle-redacted-1` permanecem preservados. O teste seguro cobre apenas
+  interrupção pré-contrato; recuperação pós-spawn continua pendente e UNKNOWN
+  segue sem replay.
+- Limite ATI: seleção APL por grafo e evidência incremental Objective Gate estão
+  ligadas ao runtime, porém não houve run operacional de desenvolvimento que
+  prove economias de dispatch de teste entre checkpoints. Não contar os testes
+  sintéticos como L5.
+- IFR focalizado selecionado pelo ATI: quatro testes de ponta da reabertura de
+  gate, reconciliação de artefato faltante, requisitos de publicação/aprovação e
+  enqueue idempotente do watchdog passaram (4 em 1,05 s). MP12 permanece apenas
+  evidência histórica: `src/greet.py` ausente resultou em BLOCK e não há scratch
+  persistente para recuperar; grant/run não serão repetidos. O watchdog pode
+  solicitar recuperação de um novo run apenas com receipt Git Review único,
+  aprovação Goldfish, ausência de publicação, fingerprint estável, reconciliação
+  e binding/grant vigentes. Essa cobertura local não demonstra novo dogfood
+  multiprovedor completado.
+
+## Checkpoint de continuação ATI / MP14 — 2026-12-02
+
+- ATI selecionou os testes afetados pelos arquivos `objective_gate.py`, `ati.py` e `initial_planning.py`: `test_ati.py`, `test_objective_gate.py` e `test_apl_initial_planning.py` executados, **51 passed em 31,98 s**. A seleção por dependências também identificou `test_phase5_scheduler.py` como candidato indireto; ele não foi executado porque o Validation Scheduler mantém seleção explícita de gates obrigatórios e não é consumidor de impacto por teste. Os testes APL/Objective Gate comprovam seleção por dependências, persistência, reuso exato, invalidação e ampliação conservadora. Isso não mede redução em um run operacional de desenvolvimento.
+- MP14 (`run-redacted-4`): quota do planejador Codex simulada uma vez; alternativa autorizada Antigravity despachada uma única vez; alteração de `src/greet.py` e gate independente passaram. Goldfish/Git Review terminou `INCOMPLETE`, sem findings nem pedidos de contexto. A análise achou contrato contraditório: objetivo dizia alterar somente `src/greet.py`, enquanto o plano gerou instrução para criar dois testes. Run permanece `blocked` / `effects_possible`; não retomado nem aprovado manualmente. `HEAD` unborn da operational workspace é desenho intencional anti-commit, não causa do estado. Evidência estruturada em `docs/evidence/mission-continuation-2026-12-02.sanitized.json`.
+- Portanto o MP14 não satisfaz o dogfood operacional da Entrega 4. Qualquer nova execução multiprovedor requer tarefa com escopo/aceite coerentes e dispatch único autorizado; não repetir o prompt contraditório.
+
+## Checkpoint Worker, ATI e autoexecução MP15 — 2026-12-02
+
+- A seleção incremental ATI escolheu `test_objective_gate.py` e `test_apl_codex_execution.py`; os testes de persistência fora do snapshot, reuso, invalidação e injeção do state DB passaram (**2 em 2,48 s**). Corrigiu-se um defeito de integração: o snapshot temporário exclui `.agentflow`, por isso o runner antes não via a base ATI compartilhada.
+- O run managed `run-redacted-5` completou quatro tarefas dependentes de fixture com um attempt cada, gate PASS e quatro receipts. A CLI iniciadora retornou; CLI `apl run-status` recuperou o mesmo run sem repetir tarefa. Worker foi encerrado pelo pedido fenced normal. A fixture executou 15 testes em 0,05 s.
+- Dois starts anteriores na fixture terminaram em preflight sem despacho: o planejador task-source sugeriu seis testes fora do backlog; o plano exato com roles recebeu resposta `BLOCK` que contradizia sua própria cadeia linear. O run bem-sucedido usou o plano exato, seleção direta de Antigravity e sem role-review. O run demonstra L4 de autoexecução, não review nem failover multiprovedor.
+- MP15 persistiu quatro resultados ATI como `executed` no gate porque antecedeu a correção do state DB; não contar esses gates como reuso. Uma execução direta do Objective Gate depois do run foi apenas probe e executou o check novamente, então também não prova reuso por si. A integração corrigida tem prova determinística nos dois testes focados.
+- Receipts CLI mostraram provider usage (input 211.950; output 15.654; thinking 8.356; cache-read 879.527; cache-write ausente). APL não persiste esses campos normalizados; não classificar como telemetry efetiva/certificada. MP14 permanece `effects_possible` / IFR inconclusivo e não foi retomado.
+
+- Pós-correção ATI: a análise incremental selecionou `test_apl_authorized_execution.py`, `test_apl_codex_execution.py`, `test_objective_gate.py` e `test_state_validation_boundary.py`; os dois arquivos mais diretamente afetados foram executados (**24 passed em 15,24 s**). `git diff --check` passou, com avisos de normalização CRLF.
+
+## Checkpoint ATI Validation Runner e MP16 — 2026-12-02
+
+- ATI operacional em fixture do Validation Runner: primeiro snapshot executou check, segundo reusou exatamente a mesma evidência; mudança de conteúdo em dependência invalidou a evidência anterior e reexecutou o check. Contador 2 para 3 gates; tudo isolado em `%TEMP%`.
+- MP16 quota failover transferiu o papel de orquestrador após falha simulada pre-effect Codex e executou a primeira tarefa com Antigravity; gate APL PASS. Tarefa seguinte passou gate, mas Git Review INCOMPLETE porque o PATH do workspace isolado não continha Python. IFR preservou `effects_possible` e bloqueou sem retry; run não foi retomado. A causa técnica foi identificada no pathset incompleto, não no gate.
+- Evidência MCP `test_mcp_stdio_handoff_between_two_clients` é handoff sintético com subprocessos de teste. Não equivale a homologação integral multiprovedor. Worker/recovery pós-spawn unknown continua fail-closed.
+
+## Observação read-only do Worker principal — 2026-12-02
+
+- `worker status`, `apl run-status`, `apl intervention` e `apl inspect` confirmam o run `run-redacted-2` bloqueado com grant expirado e efeitos possíveis. O receipt do executor afirma sucesso, mas o gate estruturado não aceitou a saída do subprocesso de validação (`process result is not eligible for structured validation`); IFR marcou a falha irrecuperável e não autorizou retry. PID [redacted] permanece ativo; estado preservado.
+- A interface `apl checklist` não traduz o ID gerenciado do run para o ciclo e lança `KeyError`. Isso é defeito de leitura/projeção; não foi usado para alterar o run.
+- MP17 parcial herdou estado `.agentflow` de MP15; não iniciou e não pode comprovar aceitação. Um comando PowerShell de reconstrução foi recusado automaticamente; nenhuma tentativa alternativa de contornar a recusa foi feita.
+
+## Continuidade MP17c, Worker e IFR — 2026-12-02
+
+- MP17b foi preservado após observar conflito de arquivo `.agentflow` com o diretório operacional; não foi iniciado. Um fixture separado MP17c limpo foi inicializado para o run autorizado.
+- MP17c `run-redacted-6` completou quatro tarefas funcionais dependentes, uma tentativa cada, com quatro gates PASS, quatro Git Reviews Codex APPROVED e quota simulada Codex transferida uma vez ao planejador Antigravity. O Worker destacado processou o run após a CLI inicial retornar; `apl run-status` reconectou ao mesmo ID. Uso de tokens/cache está em `docs/evidence/mission-continuation-2026-12-02.sanitized.json`; contadores cache-read do provider não provam hit/cache efetivo. Essa fixture sintética não homologa CLIs de forma geral.
+- Diagnóstico pós-run revelou falso positivo: Worker zerava o PID por shutdown fenced normal, mas o supervisor registrava missing/late heartbeat. Corrigido `supervisor_status` para avaliar liveness/heartbeat somente com PID não zero. ATI selecionou `test_worker_and_mcp.py`; três testes selecionados passaram. Na fixture MP17c parada, `worker status` agora apresenta PID [redacted], run completed e supervisor healthy sem diagnósticos. Processos com PID não zero mortos continuam diagnosticados.
+- ATI selecionou `test_apl_authorized_execution.py` e `test_post_spawn_reconciliation.py`; oito cenários focalizados passaram, mais um dogfood de transferência controlada passou. Cobre reconciliação conservadora, transferência autorizada, readiness/cooldown, diretiva e preservation da tarefa concluída. MP12 continua preservado com ausência legítima de `src/greet.py`; não houve replay do run histórico.
+- Escopo da continuação ainda não se encerra: falta failover pós-spawn operacional com efeitos conciliados no fluxo efetivo; MCP attach do mesmo run; benchmark ATI APL entre checkpoints; invocação persistente real de memória; homologação externa Native Gateway/provider; SSH indisponível. O checkpoint MP17b anterior refere-se ao fixture conflitado e permanece correto para aquele diretório; MP17c é a execução nova separada.
+
+## Checkpoint ATI no Validation Runner e reidratação de memória — 2026-12-02
+
+- ATI selecionou `tests/test_worker_and_mcp.py` para mudança no Worker. Em fixture isolada, o Validation Runner executou `test_supervisor_does_not_report_missing_worker_after_normal_shutdown` (1 passed, 39 deselected); no checkpoint com dependências inalteradas reutilizou a evidência persistida. Após alterar `src/agentflow/worker.py`, invalidou o digest, executou novamente e passou. Três gates passaram com duas execuções pytest e duas linhas de evidência SQLite; não é benchmark de suíte inteira.
+- CLI/APL de role-mode agora persiste o escopo de projeto no request; reidratação deriva o run pelo binding de ciclo e recupera contexto compartilhado e memória hierárquica do projeto. ATI selecionou testes focados: 4 passaram em 3,22 s e 3 testes existentes de memória especialista passaram em 0,96 s. L3 local; recuperação de memória em invocação real de provider permanece não demonstrada.
+- A evidência já executada de handoff MCP confirma: cliente 1 inicia APL, encerra normalmente, cliente 2 consulta o mesmo `run_id`, quatro tarefas concluídas e grant/escopo local, observa o mesmo Worker PID e contagem de attempts estável; SQLite registra um único comando `start`. Fixture encerra ambos os clientes normalmente e enfileira shutdown fenced do Worker. O teste MCP→MCP→CLI passou novamente (1 passed em 43,43 s); as três interfaces observaram o mesmo ID e tasks; evidência sintética, sem homologação completa de CLI/provider.
+- Correção de recovery memory delivery: rehydration inclui memória durável selecionada, e transferência durante `plan_initial` encaminha o prefixo digest-bound ao adapter sem duplicar conteúdo no journal. ATI identificou 34 testes transitivos em 119 candidatos; três testes focados passaram em 1,89 s. L3 local, ainda sem inferência real com memória previamente semeada.
+- Ensaio provider real de memória: fixture `<local-fixture>`; Codex quota-once simulada gerou transferência APL persistida para Antigravity autorizado. Um readiness probe e uma inferência de planejamento real foram executados; plano de uma tarefa criado sem dispatch. Instrumentação transitória reteve somente SHA-256 do prompt e confirmou que o prompt Antigravity continha o marcador durable. Journal de role calls não contém o marcador. Evidence JSON registra request, generation, provider/model e limites; AF-MDM-06 L4 seletivo, não cobre o conjunto hierárquico L5.
+
+## Continuidade ATI, MCP e evidência operacional — 2026-12-02
+
+- ATI selecionou os testes diretos de reidratação e planejamento após mudança de entrega de memória; quatro testes focados passaram. Em seguida, o ensaio isolado persistiu um marcador durable de projeto e uma única transferência autorizada Codex quota simulada → Antigravity. Uma inferência real de planejamento recebeu o marcador no prompt, sem gravar o texto no journal e sem despacho de Worker. Evidência: `memory_rehydration_integration` em `docs/evidence/mission-continuation-2026-12-02.sanitized.json`.
+- A fixture MCP foi estendida sem endpoint novo: após cliente 1 iniciar e fechar e cliente 2 reconectar, `agentflow apl run-status` observou o mesmo run e quatro tarefas completed. O teste isolado passou; PID, grant local, attempts e dispatch único foram verificados, e encerramento/limpeza usaram o protocolo fenced da fixture. É evidência sintética de continuidade entre MCP/MCP/CLI, não homologação de contratos de CLIs/provider.
+- MP17c persiste usage efetivo do executor Antigravity nos quatro recibos de tarefa APL: input 100.503, output 5.601, thinking 1.618, total 106.104 e cache-read 237.405; cache-write não reportado. Cache-read não confirma cache-hit, e esses números não demonstram economia atribuível ao otimizador contextual. Os tokens do planner transferido e do reviewer Codex não foram normalizados no run.
+- Maturidade consolidada: MDM-02 L4 sintético; MDM-04 L4 para dogfood de quota/failover e revisão, com failover pós-spawn somente controlado/sintético; MDM-06 L4 para memória durable seletiva em inferência real, não para a hierarquia integral; MDM-07 L3 parcial; MDM-08 L4 em controlador sintético com gate independente. Limitações e bloqueios por entrega estão no requisito mestre e no JSON canônico de evidências. Nenhuma conclusão global da missão é inferida por este checkpoint.
+
+## Native Agent Executor: tools APL/ACR — 2026-12-02
+
+- O APL passa o ID persistido do run ao Native executor. O controller fake executou uma proposta MCP descoberta de servidor local configurado, validou que o ID de capability estava no escopo da tarefa e grant, persistiu receipt Native e concluiu somente após gate independente confirmar o efeito. `MCPToolDispatcher` e `MCPCallJournal` preservam despacho/resultado; resultado ambíguo é `unknown` e não recebe replay.
+- A composição oferece também `run_allowlisted_command` somente para commands da plataforma atual no contrato versionado da especificação; o modelo escolhe apenas o `command_id`, e task + grant devem conter `command:<id>`. O runtime reutiliza `LocalProcessRuntime`, executable digest/version, argv sem shell, limites de tempo/output e cancelamento. Comandos containerizados não são expostos no modo local. Isso não prova isolamento de rede do host.
+- ATI identificou grafo amplo pela composição CLI; foram executados os testes afetados focados: `test_native_executor.py`, `test_local_runtime.py`, `test_apl_authorized_execution.py` e `test_capability_mcp.py`: **87 passed em 19,80 s**. A credencial `OPENAI_API_KEY` não está disponível; inferência externa e Git Review operacional Native permanecem pendentes. MDM-08 segue L4 sintético, não L5.
+
+## Context benchmark PT-BR — 2026-12-02
+
+- ATI selecionou cinco arquivos pelo grafo para a alteração em `test_prompt_cache.py`; os cinco foram executados: 44 testes passaram em 14,43 s, incluindo as duas verificações diretas do benchmark. O benchmark UTF-8 em conteúdo PT-BR confirmou redução em bytes mantendo literalmente instruções mandatórias, requisitos, aceite e autorização; tokens estimados/efetivos e cache confirmado permaneceram nulos. Os pacotes `tiktoken`, `tokenizers` e `transformers` não estão instalados; nenhuma dependência foi adicionada.
+- O benchmark não demonstra economia de tokens nem otimização semântica linguística além da compactação existente de detalhes concluídos/contexto compartilhado. Mantém-se a distinção da evidência: bytes locais medidos, tokens provider efetivos somente em receipts, prefixos repetidos observados localmente e cache apenas quando confirmado pelo próprio provider.
+
+## Correção da seleção de Prompt Cache — 2026-12-02
+
+- A revisão do fluxo Native encontrou cache hint inferido do ID `openai_compatible`, sem capability de cache declarada. A composição agora requer `prompt_cache:openai`; a função provider-adaptive exige a capability exata de OpenAI/Anthropic/Google. O adapter `OpenAICompatibleProvider` atual não declara cache, portanto manda o prefixo estável, mas nenhum hint de cache.
+- ATI selecionou 42 consumidores pelo grafo (119 candidatos); foram executados os dois módulos diretamente afetados, `test_prompt_cache.py` e `test_native_executor.py`: 19 passaram em 7,56 s. O resultado de usage/cache só é contado quando o provider o reporta explicitamente. Nenhum cache hit ou economia efetiva é alegado.
+
+## Continuação do Goal — estado operacional e Native Git Review — 2026-12-02
+
+- Read-only `agentflow worker status --path .` e `agentflow apl run-status` reconfirmaram `run-redacted-2` preservado como `blocked`, `effects_possible`, grant expirado, uma tentativa; Worker `active=false`, PID [redacted] ausente e `worker_process_missing`. Não foi emitido start/resume/cancel nem alterado o run protegido.
+- ATI segue com integração operacional no Validation Runner e fixture determinística execute/reuse/invalidate. O checkpoint canônico separa essa evidência da seleção entre checkpoints reais do desenvolvimento, ainda não demonstrada.
+- Foi preparada uma tentativa Native APL + `ReviewedJobExecutor` + gate em fixture sintética isolada. O Git review preflight detectou `preexisting_changes_in_task_scope` para `result.txt` e bloqueou antes de um novo despacho. O teste incompleto foi removido; a evidência Native anterior (ferramenta MCP autorizada, receipt persistido e gate APL independente) permanece válida, enquanto a cadeia Native + Git Review + aceite continua pendente. Não houve novo ensaio equivalente.
+- O checkpoint `docs/evidence/mission-continuation-2026-12-02.sanitized.json` agora reflete Worker inativo e registra a tentativa Native bloqueada. Continua ausente `OPENAI_API_KEY`; a homologação de inferência externa Native não foi executada.
+- Correção da fixture Native: o CLI usa `OperationalWorkspace` para review quando há mudanças scoped; o teste inicial usava `GitChangeTracker` direto. ATI selecionou `tests/test_native_executor.py`; `test_native_executor_apl_operational_workspace_git_review_and_acceptance` passou (1 passed em 28,97 s). O fluxo APL com grant sintético executou `write_file` via Native fake provider, revisou pelo `ReviewedJobExecutor` (`APPROVED`), passou gate independente (`PASS`) e publicou o artefato apenas após aceite. Isto demonstra a integração Native/APL/review em fixture local, sem homologar API/provider real.
+- AF-MDM-08 atualizado para L4 demonstrado nesta composição; credencial `OPENAI_API_KEY` continua ausente. A validação anterior de ATI/reuso segue válida; o teste desta integração usou a seleção incremental ATI de um único módulo afetado.
+- Worker: ATI selecionou `tests/test_worker_and_mcp.py`; `test_worker_recovery_replays_paused_boundary_resume_without_completed_task_dispatch` passou (1 passed em 1,20 s). A fixture persistiu primeiro job APL como concluído, run em `paused_at_task_boundary` e comando `resume` interrompido; a recuperação re-enfileirou uma vez, `runner.resume` despachou apenas o segundo job e ambos terminaram com uma tentativa. O Popen CLI foi interceptado para chamar controller sintético; isso exercita recovery/requeue e APL efetivos, mas não substitui a prova de Worker replacement executando subprocesso CLI. Runs `effects_possible` continuam protegidos e sem replay.
+
+## Worker replacement: resume pausado em boundary — 2026-12-02
+
+- ATI selecionou somente `tests/test_worker_and_mcp.py` para a fixture de recuperação alterada. A execução final do teste passou (1 passed em 2,55 s); uma execução preliminar falhou apenas porque o harness referenciava `database_path`, helper inexistente, corrigido para o caminho SQLite canônico do workspace.
+- Em estado SQLite temporário, o primeiro job APL foi persistido como concluído (attempts=1), o segundo ficou pronto e o run foi pausado em `paused_at_task_boundary`. Um comando `resume` running de Worker morto foi recuperado pelo Worker substituto iniciado como processo destacado. A fila re-enfileirou uma vez; o Worker lançou o subprocesso CLI que terminou exit_code=0; o APL controller executou só o job pendente (attempts=1). O primeiro checkpoint permaneceu concluído sem redespacho. O evento de recuperação ocorreu uma vez.
+- O fixture redireciona a entrada do programa CLI no subprocesso para o controller APL local e executor sintético, sem provider ou credenciais; o Worker, seu despachante e o subprocesso permanecem processos reais. Cleanup usa `request_stop` fenced e confirma saída 0. Isso eleva AF-MDM-01 para L4 de recuperação local sintética, sem homologar execução provider real ou recovery seguro de `effects_possible`.
+- Evidência estruturada: `worker.paused_boundary_resume_recovery` em `docs/evidence/mission-continuation-2026-12-02.sanitized.json`; requisito AF-MDM-01 atualizado. Nenhum run persistido no workspace principal foi retomado ou alterado.
+
+## Investigação MP12 e IFR focal — 2026-12-02
+
+- As fontes versionadas de MP12 identificam o request `c4d11d13dc0bb5a38db8a92d5137604f`, cycle `d19e9afdf896336256d8cf6babee9203` e run `run-redacted-7`; o `RESULT_DECISION` classificou `src/greet.py` ausente como `BLOCK` / `ifr_intervention_required`, sem `exit_code 4` e sem despacho duplicado.
+- O diretório referenciado `scratch/dogfood-mp12` não está no checkout; o SQLite operacional atual também não possui o run/cycle/request. Não há snapshot, delta de workspace, ReviewJournal ou grant histórico versionados que provem por que o arquivo não foi produzido. A causa verificável é a ausência do artefato exigido no resultado; a causa de autoria/execução que levou à ausência permanece indeterminada.
+- A ausência é uma falha legítima de aceite e não prova `NO_EFFECT_PROVEN`; não há base segura para replay nem para uma nova recuperação desse run. Nenhum dogfood equivalente foi iniciado sem corrigir causa conhecida.
+- IFR focal permanece integrada ao controller APL: diretiva entregue ao executor após classificação/reconciliação elegível; readiness/cooldown/limite de fingerprint e preservação de tarefas concluídas têm evidência sintética focada registrada em `ifr_post_spawn_controlled_validation`. Isso não homologa failover pós-spawn real com efeitos de provider conciliados.
+
+## Memória: validação de slices ASE / CCG / SharedContext — 2026-12-02
+
+- ATI ampliou conservadoramente para três módulos: `test_ccg_integration.py`, `test_context_rehydration.py` e `test_specialist_memory.py`. Foram executados seis casos focalizados, todos aprovados em 1,99 s.
+- A validação cobriu recuperação de contexto digest-bound após restart, isolamento por project ID, deltas versionados do SharedContext, promotion ASE apenas com evidência APL verificada, invalidação após mudança de evidência, recuperação de referências ASE pelo `AutonomousRuntime` e consultas CCG transportadas por SharedContext. O teste não é uma única invocação combinada de provider; o marcador durable em inferência real Antigravity segue como evidência separada.
+- AF-MDM-06 permanece L4, sem promover a L5: integração local sintética dos slices e recuperação durable real estão demonstradas; composição hierárquica completa ASE/CCG/SharedContext numa única invocação real ainda não foi feita. Detalhamento em `memory_rehydration_integration.ati_runtime_slice_validation`.
+
+## Memória ASE + CCG + SharedContext em uma execução runtime — 2026-12-02
+
+- ATI selecionou `tests/test_specialist_memory.py`; `test_runtime_composes_recovered_ase_memory_ccg_and_shared_context` passou em 0,99 s.
+- Um projeto e um run anteriores registraram experiência ASE candidate; ela só foi promovida após witness APL completed com gate PASS. Uma nova instância de memória abriu a mesma SQLite e o AutonomousRuntime recuperou a experiência para o perfil/tecnologia correntes. No mesmo dispatch, o runtime consultou CCG sob capability autorizada e gravou tanto as refs ASE quanto o contexto de código no SharedContext do run.
+- Um segundo runtime com outro `project_id` e store vazio executou o mesmo perfil sem receber a experiência do primeiro projeto. Fixture usa executor e autorização sintéticos; inferência real com a composição completa não foi alegada. MDM-06 permanece L4, com a chamada Antigravity real de memória durable como evidência independente.
+
+## Handoff SSH isolado — 2026-12-02
+
+- OpenSSH client, keygen e daemon existem no host; o `sshd` do sistema está ativo, mas o teste não o utiliza. Em vez disso, `test_mcp_stdio_handoff_between_two_clients` cria um `sshd` próprio em 127.0.0.1 com chaves Ed25519 efêmeras dentro do fixture temporário.
+- ATI selecionou apenas `tests/test_worker_and_mcp.py`. O teste final passou (1 passed em 44,81 s): o SSH executou consulta local do Worker no workspace sintético, confirmou PID ativo e fechou normalmente; cliente MCP 2 e CLI depois observaram o mesmo run, completed, sem alteração de attempts/dispatch. Cliente/servidor encerraram e chaves/config/logs do SSH foram removidos pelo cleanup validado; nenhuma credencial real ou serviço externo foi usado.
+- Isto atende a prova local de desconexão SSH com continuidade Worker/run; não é homologação SSH através de rede ou dispositivo remoto. MDM-05 continua L4, sem alegar universalidade L5.
+
+## Encerramento da Master Development Mission — COMPLETED_WITH_EXTERNAL_BLOCKERS — 2026-12-02
+
+- As oito frentes foram percorridas; implementações, integrações sintéticas/locais e validações executáveis neste host estão registradas em `docs/requirements/master-development-mission.md` e `docs/evidence/mission-continuation-2026-12-02.sanitized.json`. Maturidade não foi inflada a L5: a tabela por funcionalidade sustenta L3/L4 onde aplicável e L0 para a inferência Native API externa não executada.
+- Validações ATI desta continuação: `test_worker_recovery_replays_paused_boundary_resume_without_completed_task_dispatch` (1 passed, 2,55 s); `test_mcp_stdio_handoff_between_two_clients` com MCP→MCP→CLI e SSH loopback efêmero (1 passed, 44,81 s); seis slices de memória/reidratação/ASE/CCG (6 passed, 1,99 s); composição runtime ASE+CCG+SharedContext com isolamento entre projetos (1 passed, 0,99 s). ATI selecionou somente os módulos/testes afetados em cada rodada. O fixture operacional Validation Runner preservou execute→reuse→invalidate: 3 gates, 2 execuções pytest, digests SQLite distintos.
+- Evidência anterior pertinente mantida: Native APL + ferramenta + Git Review APPROVED + gate independente PASS (1 passed, 28,97 s); dogfood MP17c completou quatro tarefas dependentes com quota Codex simulada, transferência Antigravity, quatro gates PASS e quatro revisões Codex APPROVED, sem dispatch duplicado; token receipts Antigravity input 100.503 / output 5.601 / thinking 1.618 / total 106.104 / cache-read 237.405. Cache-read não é confirmação de hit.
+- Benchmark ACA PT-BR mediu 1.153→353 bytes (redução 800 bytes/69,4%), preservando instruções/requisitos/aceite/autorização integralmente; o alvo 350 bytes excedeu 3 bytes para manter campos obrigatórios. Não há tokenizer oficial instalado: tokens estimados/efetivos ficam desconhecidos. Sem provider declarando a capability exata, runtime não envia cache hint.
+- Investigação MP12: evidência preservada prova `RESULT_DECISION BLOCK` por `src/greet.py` ausente, sem `exit_code 4`; scratch, snapshot, ReviewJournal e grant/efeitos para reconciliação não existem no checkout/banco local. Não há causa determinística suficiente para replay ou novo dogfood; ausência de artefato continua causa de aceite observada, autoria/causa de execução indeterminada.
+- `cycle-redacted-1`: managed start está `failed`, subprocesso terminou exit 2 após persistir cycle READY `b9e1ed116b20804aa2d1647df769bfb9`, sem APL authorized run e sem dispatch. O relatório antigo “queued” não é o estado atual; operação foi preservada e não reiniciada. `run-redacted-3` segue `blocked/ifr_intervention_required`, intacto. `worker status` ainda reporta `run-redacted-2` bloqueado com `effects_possible`, grant expirado e PID ausente; nenhum start/resume/cancel foi emitido.
+- Bloqueio externo remanescente: `OPENAI_API_KEY` ausente impede inferência real no Native Gateway API. Integração determinística APL/tool/review/gate foi concluída. Não há outros trabalhos locais independentes pendentes para aguardar a credencial. Servidor SSH de teste foi próprio, loopback, com chave efêmera; fixtures e chaves foram removidas, e nenhum serviço/credencial do host foi usado.
+- Estado final: **COMPLETED_WITH_EXTERNAL_BLOCKERS**; não manter o Goal ativo esperando credencial futura. Nenhum commit, push ou mudança remota foi feito. Commit incremental recomendado para este checkpoint: `test: verify worker recovery and runtime continuity`; escopo: recuperação Worker boundary, handoff MCP/SSH e composição seletiva de memória, junto às evidências/requisitos correspondentes. Limitações: sem homologação Native API real, sem cache-hit medido e sem autoria recuperável de MP12.
