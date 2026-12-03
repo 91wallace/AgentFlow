@@ -90,6 +90,26 @@ class GitChangeTracker:
                     or OperationalWorkspace._excluded_file(relative))
         if any(not is_operational_ignored(name) for name in ignored.split(b"\0") if name):
             raise GitConflict("review_ignored_source_in_task_scope")
+        untracked = self._read("ls-files", "--others", "--exclude-standard", "-z")
+        for raw_name in untracked.split(b"\0"):
+            if not raw_name:
+                continue
+            name = raw_name.decode("utf-8")
+            relative = name.rstrip("/")
+            if any(part.casefold() in {".git", ".agentflow"}
+                   for part in PurePosixPath(relative).parts):
+                continue
+            target = safe_path(self.root, relative)
+            if target.is_symlink():
+                raise GitConflict("review_symlink_forbidden")
+            if not target.is_dir() or not ((target / ".git").is_dir() or (target / ".git").is_file()):
+                continue
+            overlaps = any(
+                relative == item or relative.startswith(item.rstrip("/") + "/")
+                or item.startswith(relative.rstrip("/") + "/")
+                for item in scope if not item.startswith(("network:", "task:")))
+            if overlaps:
+                raise GitConflict("review_nested_repository_in_task_scope")
 
     def _identity(self):
         top = Path(os.fsdecode(self._read("rev-parse", "--show-toplevel").strip())).resolve(strict=True)
@@ -151,6 +171,20 @@ class GitChangeTracker:
         if not identity["head"].startswith("unborn:"):
             names.update(name.decode("utf-8") for name in self._read("ls-tree", "-r", "--name-only", "-z", "HEAD").split(b"\0") if name)
         untracked = {name.decode("utf-8") for name in self._read("ls-files", "--others", "--exclude-standard", "-z").split(b"\0") if name}
+        opaque_repositories = set()
+        for name in tuple(untracked):
+            relative = name.rstrip("/")
+            if any(part.casefold() in {".git", ".agentflow"}
+                   for part in PurePosixPath(relative).parts):
+                continue
+            target = safe_path(self.root, relative)
+            if target.is_symlink():
+                raise GitConflict("review_symlink_forbidden")
+            if target.is_dir():
+                if not ((target / ".git").is_dir() or (target / ".git").is_file()):
+                    raise GitConflict("review_untracked_directory_not_repository")
+                opaque_repositories.add(relative)
+                untracked.remove(name)
         untracked = {name for name in untracked if not any(part in {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
                                                           for part in PurePosixPath(name).parts)}
         names.update(untracked)
@@ -168,7 +202,8 @@ class GitChangeTracker:
         if os.name == "nt" and len({name.casefold() for name in names}) != len(names):
             raise GitConflict("review_case_collision")
         files = {name: file_state(self.root, name) for name in sorted(names)}
-        return {"schema_version": 1, **identity, "index": index, "dirty": sorted(dirty & names), "files": files}
+        return {"schema_version": 1, **identity, "index": index, "dirty": sorted(dirty & names),
+                "files": files, "opaque_repositories": sorted(opaque_repositories)}
 
     def _index_text(self, entry):
         if entry is None:
@@ -187,6 +222,13 @@ class GitChangeTracker:
             return None
 
     def changes(self, before, after, scope, prior_owned=()):
+        if before.get("opaque_repositories", []) != after.get("opaque_repositories", []):
+            raise GitConflict("review_nested_repository_inventory_changed")
+        for relative in after.get("opaque_repositories", []):
+            if any(relative == item or relative.startswith(item.rstrip("/") + "/")
+                   or item.startswith(relative.rstrip("/") + "/")
+                   for item in scope if not item.startswith(("network:", "task:"))):
+                raise GitConflict("review_nested_repository_in_task_scope")
         changes = []
         metadata_changed = any(before[key] != after[key] for key in ("head", "head_ref", "root_identity", "root", "common"))
         for name in sorted(set(before["files"]) | set(after["files"]) | set(before["index"]) | set(after["index"])):

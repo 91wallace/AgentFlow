@@ -192,3 +192,54 @@ def test_classify_validation_failure_distinguishes_config_infra_vs_implementatio
     assert classify_validation_failure(classify_pytest_exit_code(1)) == "implementation"
     assert classify_validation_failure(classify_pytest_exit_code(5)) == "implementation"
     assert classify_validation_failure(classify_pytest_exit_code(99)) == "unknown"
+
+
+def test_targeted_recovery_directive_detects_no_progress_cycle():
+    from agentflow.apl.post_spawn_reconciliation import build_targeted_recovery_directive
+
+    d1 = build_targeted_recovery_directive(
+        missing_artifacts=("src/greet.py",),
+        failed_checks=("python-pytest",),
+        exit_classification="test_failed",
+    )
+    assert d1["action"] == "repair"
+    assert d1["category"] == "implementation"
+
+    d2 = build_targeted_recovery_directive(
+        missing_artifacts=("src/greet.py",),
+        failed_checks=("python-pytest",),
+        exit_classification="test_failed",
+        seen_fingerprints=(d1["fingerprint"],),
+    )
+    assert d2["action"] == "escalate"
+    assert d2["reason"] == "no_progress_cycle_detected"
+
+
+def test_select_authorized_substitute_executor_respects_readiness_and_cooldown(tmp_path: Path):
+    from datetime import datetime, timezone
+    from agentflow.agents.readiness import OperationalReadinessRecord, OperationalReadinessStore
+    from agentflow.apl.post_spawn_reconciliation import select_authorized_substitute_executor
+
+    store = OperationalReadinessStore(tmp_path / "state.sqlite3")
+    store.record(
+        OperationalReadinessRecord(
+            adapter_id="antigravity",
+            adapter_version="1.5.21",
+            provider_id="google-antigravity",
+            requested_model="gemini-4-hydrogen-low",
+            effective_model="gemini-4-hydrogen-low",
+            profile_digest="",
+            execution_mode="inference_only",
+            observed_at=datetime.now(timezone.utc).isoformat(),
+            ttl_seconds=300,
+            status="ready",
+            receipt_ref="sha256:" + "a" * 64,
+        )
+    )
+    candidates = [
+        {"adapter_id": "antigravity", "adapter_version": "1.5.21", "provider_id": "google-antigravity", "model_id": "gemini-4-hydrogen-low"},
+    ]
+    assert select_authorized_substitute_executor(candidates, store, {("google-antigravity", "gemini-4-hydrogen-low")}) is not None
+    assert select_authorized_substitute_executor(
+        candidates, store, {("google-antigravity", "gemini-4-hydrogen-low")}, cooldowns={("google-antigravity", "gemini-4-hydrogen-low")}
+    ) is None

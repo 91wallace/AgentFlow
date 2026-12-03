@@ -52,6 +52,26 @@ def test_untracked_added_deleted_and_exact_rename(tmp_path):
         assert next(item for item in changes if item["path"] == "new.py")["kind"] == "added"
 
 
+def test_untracked_nested_repository_is_opaque_and_blocks_overlapping_scope(tmp_path):
+    root = repository(tmp_path / "repo")
+    nested = root / "docs" / "evidence" / "operational-workspace"
+    nested.mkdir(parents=True)
+    git(nested, "init", "-q")
+    (nested / "private-state.txt").write_text("preserve me\n")
+
+    with GitLocalProvider() as provider:
+        tracker = GitChangeTracker(provider, root)
+        before = tracker.capture()
+        assert "docs/evidence/operational-workspace" in before["opaque_repositories"]
+        assert "docs/evidence/operational-workspace" not in before["files"]
+        assert tracker.changes(before, before, ("src",)) == []
+        with pytest.raises(GitConflict, match="nested_repository_in_task_scope"):
+            tracker.check_scope(("docs",))
+        with pytest.raises(GitConflict, match="nested_repository_in_task_scope"):
+            tracker.changes(before, before, ("docs/evidence/operational-workspace/tests",))
+        assert (nested / "private-state.txt").read_text() == "preserve me\n"
+
+
 @pytest.mark.parametrize("kind", ["staged", "unstaged", "untracked"])
 def test_preexisting_changes_are_not_claimed_or_automatically_published(tmp_path, kind):
     root = repository(tmp_path / "repo")

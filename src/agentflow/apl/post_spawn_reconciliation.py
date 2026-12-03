@@ -104,3 +104,49 @@ def classify_validation_failure(exit_classification: str) -> str:
     if exit_classification in {"test_failed", "no_tests_collected"}:
         return "implementation"
     return "unknown"
+
+
+def build_targeted_recovery_directive(
+    *,
+    missing_artifacts: tuple[str, ...] = (),
+    failed_checks: tuple[str, ...] = (),
+    exit_classification: str = "unknown_error",
+    seen_fingerprints: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Build a targeted IFR recovery directive and detect no-progress cycles."""
+    from hashlib import sha256
+    import json
+
+    category = classify_validation_failure(exit_classification)
+    payload = {
+        "category": category,
+        "exit_classification": exit_classification,
+        "failed_checks": sorted(failed_checks),
+        "missing_artifacts": sorted(missing_artifacts),
+    }
+    fp = "sha256:" + sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    if fp in seen_fingerprints:
+        return {"action": "escalate", "reason": "no_progress_cycle_detected", "fingerprint": fp, **payload}
+    return {"action": "repair", "reason": "targeted_recovery_authorized", "fingerprint": fp, **payload}
+
+
+def select_authorized_substitute_executor(
+    candidates: list[dict[str, str]],
+    readiness_store: Any,
+    authorized_alternatives: set[tuple[str, str]],
+    cooldowns: set[tuple[str, str]] = frozenset(),
+) -> dict[str, str] | None:
+    """Select an authorized, ready, non-cooled-down substitute executor."""
+    for cand in candidates:
+        pair = (cand.get("provider_id", ""), cand.get("model_id", ""))
+        if pair not in authorized_alternatives or pair in cooldowns:
+            continue
+        if readiness_store.latest_valid(
+            cand["adapter_id"],
+            cand.get("adapter_version", "unknown"),
+            pair[0],
+            pair[1],
+            cand.get("profile_digest", ""),
+        ) is not None:
+            return cand
+    return None

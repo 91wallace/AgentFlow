@@ -21,6 +21,10 @@ from typing import Callable, Protocol
 from uuid import uuid4
 
 from .contracts import APLState, CycleSnapshot, ExecutionOutcome, JobProposal, ResultObserver
+from .post_spawn_reconciliation import (
+    build_targeted_recovery_directive,
+    select_authorized_substitute_executor,
+)
 from .execution_contracts import (ExecutionLimits, TaskExecutionLimits,
                                   FinancialBudgetMode, FinancialBudgetPolicy)
 from .execution_identity import (attempt_id as _attempt_id,
@@ -2057,6 +2061,7 @@ class AuthorizedExecutionController:
                                                   now=self.clock())
             self.runs.mark_running(run_id, ready.job_id, now=self.clock())
             attempt_started = time.monotonic()
+            outcome = None
             try:
                 execute_authorized = getattr(self.executor, "execute_authorized", None)
                 if callable(execute_authorized):
@@ -2097,6 +2102,8 @@ class AuthorizedExecutionController:
                         )
                         if getattr(self.executor, "supports_attempt_number", False):
                             execution_kwargs["attempt_number"] = reservation["attempt"]
+                        if getattr(self.executor, "supports_apl_run_id", False):
+                            execution_kwargs["apl_run_id"] = run_id
                         outcome = execute_authorized(
                             cycle_id, dispatch_job, binding, reservation["operation_id"],
                             **execution_kwargs)
@@ -2148,11 +2155,27 @@ class AuthorizedExecutionController:
                 decision = policy.decide(recovery_context)
                 diagnosis_record = _diagnosis_record(diagnosis, reservation)
                 decision_record = _decision_record(decision, reservation)
+                if decision.retry and hasattr(self.executor, "readiness_store") and hasattr(self.executor, "substitute_candidates"):
+                    sub = select_authorized_substitute_executor(
+                        getattr(self.executor, "substitute_candidates", ()),
+                        self.executor.readiness_store,
+                        getattr(self.executor, "authorized_alternatives", set()),
+                        getattr(self.executor, "cooldowns", set()),
+                    )
+                    if sub is not None:
+                        decision_record["substitute_executor"] = sub
                 alternate_supported = (
                     decision.strategy_id in {"default", reservation["strategy_id"]}
                     or callable(getattr(self.executor, "execute_recovery", None))
                     or callable(getattr(self.executor, "execute_authorized_recovery", None)))
                 if decision.retry and alternate_supported:
+                    directive = build_targeted_recovery_directive(
+                        failed_checks=(diagnosis.failure_code,),
+                        exit_classification=diagnosis.failure_code,
+                    )
+                    decision_record["recovery_directive"] = directive
+                    if callable(getattr(self.executor, "apply_recovery_directive", None)):
+                        self.executor.apply_recovery_directive(ready.job_id, directive)
                     self.runs.record_retryable_ifr(
                         run_id, ready.job_id, decision.strategy_id,
                         diagnosis_record, decision_record, elapsed_seconds=elapsed,
@@ -2187,6 +2210,24 @@ class AuthorizedExecutionController:
                                                      strategy_id=reservation["strategy_id"])
                 summary["diagnosis"] = _diagnosis_record(diagnosis, reservation)
                 summary["decision"] = decision_record
+                exit_code = next(
+                    (
+                        item.get("exit_code")
+                        if item.get("exit_code") is not None
+                        else item.get("failure_diagnostic", {}).get("details", {}).get("exit_code")
+                        for item in (outcome.evidence if outcome is not None else ())
+                        if isinstance(item, dict)
+                        and (item.get("exit_code") is not None
+                             or item.get("failure_diagnostic", {}).get("details", {}).get("exit_code") is not None)
+                    ),
+                    None,
+                )
+                if exit_code is not None:
+                    from agentflow.validation.runtime import classify_pytest_exit_code
+                    summary["recovery_directive"] = build_targeted_recovery_directive(
+                        failed_checks=(diagnosis.failure_code,),
+                        exit_classification=classify_pytest_exit_code(int(exit_code)),
+                    )
                 self.runs.escalate_ifr(run_id, ready.job_id, task_state="unknown",
                                        summary=summary, now=self.clock(),
                                        elapsed_seconds=time.monotonic() - attempt_started)
@@ -2269,6 +2310,24 @@ class AuthorizedExecutionController:
                                                      strategy_id=reservation["strategy_id"])
                 summary["diagnosis"] = _diagnosis_record(diagnosis, reservation)
                 summary["decision"] = decision_record
+                exit_code = next(
+                    (
+                        item.get("exit_code")
+                        if item.get("exit_code") is not None
+                        else item.get("failure_diagnostic", {}).get("details", {}).get("exit_code")
+                        for item in outcome.evidence
+                        if isinstance(item, dict)
+                        and (item.get("exit_code") is not None
+                             or item.get("failure_diagnostic", {}).get("details", {}).get("exit_code") is not None)
+                    ),
+                    None,
+                )
+                if exit_code is not None:
+                    from agentflow.validation.runtime import classify_pytest_exit_code
+                    summary["recovery_directive"] = build_targeted_recovery_directive(
+                        failed_checks=(code,),
+                        exit_classification=classify_pytest_exit_code(int(exit_code)),
+                    )
                 self.runs.escalate_ifr(run_id, ready.job_id,
                                        task_state="unknown" if outcome.status == "unknown" else "failed",
                                        summary=summary, now=self.clock())

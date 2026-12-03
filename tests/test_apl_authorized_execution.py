@@ -1009,6 +1009,34 @@ def test_no_effect_without_authorized_useful_strategy_escalates_without_retry(tm
     assert any(event["event_type"] == "ifr.escalated" for event in state["events"])
 
 
+def test_ifr_directive_is_delivered_and_focused_default_retry_completes(tmp_path):
+    diagnosis = FailureDiagnosis(
+        FailureKind.QUALITY_FAILURE, Recoverability.POTENTIALLY_RECOVERABLE,
+        EffectState.NO_EFFECT_PROVEN, "acceptance_criteria_failed",
+        recommended_strategy_id="default", quality_result=QualityResult.FAIL)
+    executor = SyntheticExecutor(outcomes=[NoEffectExecutionError(
+        "explicit missing acceptance artifact", diagnosis=diagnosis)])
+    applied = []
+    executor.apply_recovery_directive = lambda job_id, directive: applied.append(
+        (job_id, directive))
+    _path, _cycles, runs, resolver, runner, snapshot = _setup(
+        tmp_path, executor=executor)
+    from agentflow.apl.failure_recovery import RecoveryLimits
+    run_id = runs.create(cycle_id="cycle-1", grant=resolver.grant, snapshot=snapshot,
+                         recovery_limits=RecoveryLimits(max_equivalent_repeats=1))
+    result = runner.run(run_id)
+    assert result["status"] == "completed"
+    assert len(executor.calls) == 3  # focused retry of first job, then its dependent
+    assert applied[0][0] == "first"
+    assert applied[0][1]["action"] == "repair"
+    state = runs.load(result["run_id"])
+    assert state["tasks"][0]["attempts"] == 2
+    assert state["tasks"][1]["attempts"] == 1
+    retry = next(json.loads(event["payload_json"]) for event in state["events"]
+                 if event["event_type"] == "ifr.retry_decision")
+    assert retry["recovery_directive"]["action"] == "repair"
+
+
 def test_authorized_alternate_strategy_retries_same_operation_as_new_attempt(tmp_path):
     from dataclasses import replace
     snapshot = _snapshot([JobProposal("only", "single", (), ("workspace",), ("ok",))])
