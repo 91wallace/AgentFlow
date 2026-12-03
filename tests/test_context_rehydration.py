@@ -16,6 +16,7 @@ def test_rehydrate_orchestrator_context_includes_required_sections_and_deduplica
         reviewer=RoleBinding("antigravity", "google", "gemini-2.5-pro", "explicit"),
     )
     req_input = {
+        "project_id": "proj-1",
         "objective": "Implementar Context Rehydration",
         "mandatory_instructions": ["Preserve invariants", "Use SQLite"],
         "requirements": ["AF-ACA-01"],
@@ -30,13 +31,30 @@ def test_rehydrate_orchestrator_context_includes_required_sections_and_deduplica
         store.request("req-1", req_input)
         store.configure("req-1", roles)
         store.call("req-1", "plan_step", {"step": 1}, lambda: {"ok": True}, authority_generation=0)
+        from agentflow.apl.contracts import APLState, CycleSnapshot
+        from agentflow.apl.persistence import SQLiteCycleStore
+        SQLiteCycleStore(db_path).create(CycleSnapshot(
+            "run-1", req_input["objective"], (), APLState.READY, (), (), 0, 0))
+        store.bind_cycle("req-1", "run-1")
 
     registry = SharedContextRegistry(db_path, "proj-1", "run-1")
     registry.put_delta("plan_status", "draft")
     registry.put_delta("plan_status", "approved")
 
-    ctx = rehydrate_orchestrator_context(db_path, "req-1", project_id="proj-1", run_id="run-1")
+    from agentflow.prompt_cache import PersistentHierarchicalMemory
+    memory = PersistentHierarchicalMemory(db_path, "proj-1")
+    memory.put("durable", "architecture-sqlite", {"decision": "SQLite for local state"},
+               provenance="adr-0031")
+    memory.put("durable", "frontend-animation", {"decision": "CSS motion"},
+               provenance="ase-frontend-2")
+    PersistentHierarchicalMemory(db_path, "proj-other").put(
+        "durable", "architecture-sqlite", {"decision": "other project"},
+        provenance="foreign")
 
+    ctx = rehydrate_orchestrator_context(db_path, "req-1")
+
+    assert ctx["project_id"] == "proj-1"
+    assert ctx["run_id"] == "run-1"
     assert ctx["objective"] == "Implementar Context Rehydration"
     assert ctx["mandatory_instructions"] == ["Preserve invariants", "Use SQLite"]
     assert ctx["requirements"] == ["AF-ACA-01"]
@@ -47,6 +65,8 @@ def test_rehydrate_orchestrator_context_includes_required_sections_and_deduplica
     assert ctx["changes"] == ["src/agentflow/context_rehydration.py"]
     assert ctx["evidence_and_checkpoints"] == ["docs/evidence/gw02-gateway-cli-real-2026-12-01.md"]
     assert ctx["shared_context"] == {"plan_status": "approved"}
+    assert [item["key"] for item in ctx["durable_memory"]] == ["architecture-sqlite"]
+    assert ctx["durable_memory"][0]["provenance"] == "adr-0031"
     assert ctx["context_digest"].startswith("sha256:")
 
 
@@ -61,6 +81,62 @@ def test_rehydrate_orchestrator_context_rejects_missing_request(tmp_path: Path):
         pass
     with pytest.raises(IntegrityError, match="role_request_missing"):
         rehydrate_orchestrator_context(db_path, "req-missing")
+
+
+def test_initial_planning_transfer_delivers_newly_rehydrated_context():
+    from agentflow.apl.role_orchestration import JournaledOrchestrator
+    from agentflow.state.roles import digest
+
+    marker = "durable-memory-from-transfer"
+    recovered = {
+        "schema_version": 1, "request_id": "req-transfer", "generation": 1,
+        "objective": "Continue the saved work", "mandatory_instructions": ["preserve scope"],
+        "requirements": [], "plan": {}, "acceptance_criteria": [],
+        "tasks": {"completed": [], "completed_older_ids": [], "pending": [], "active": []},
+        "prior_decisions": [], "changes": [], "evidence_and_checkpoints": [],
+        "authorizations": {"transfer_policy": {"enabled": True}},
+        "shared_context": {}, "durable_memory": [{"key": "fixture", "value": marker}],
+    }
+    recovered["context_digest"] = digest(recovered)
+
+    class Store:
+        calls = 0
+
+        def call(self, _request_id, _kind, _input_data, invoke, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                error = RuntimeError("simulated provider failure")
+                error.agentflow_call_id = "sha256:" + "a" * 64
+                raise error
+            return invoke()
+
+        def orchestrator_state(self, _request_id):
+            return 1, None
+
+    class Context:
+        recovery_prefix = ""
+
+        def to_mapping(self):
+            return {"objective": "Continue the saved work"}
+
+    class Planner:
+        def plan_initial(self, _context):
+            raise AssertionError("initial provider call is fault-injected before invocation")
+
+    class Substitute:
+        def plan_initial(self, context):
+            return context.recovery_prefix
+
+    target = Substitute()
+    orchestrator = JournaledOrchestrator(
+        Store(), "req-transfer", Planner(),
+        transfer_handler=lambda *_args: (target, recovered),
+    )
+
+    result = orchestrator.plan_initial(Context())
+
+    assert marker in result
+    assert "preserve scope" in result
 
 
 def test_call_fences_stale_instance_on_result_publication_and_protects_generation_payload(tmp_path: Path):
@@ -152,6 +228,7 @@ def test_recovery_prefix_rejects_corrupt_digest_and_restart_delivers_context_to_
         selection_policy_digest=policy["policy_digest"],
     )
     req_input = {
+        "project_id": "proj-restart",
         "objective": "Verify restart delivery",
         "mandatory_instructions": ["Keep invariants"],
         "acceptance_criteria": ["Substitute sees objective"],
@@ -201,11 +278,28 @@ def test_recovery_prefix_rejects_corrupt_digest_and_restart_delivers_context_to_
 
     # Restart: new journal & orchestrator on same DB uses generation 1 and delivers context to planner
     seen_prompts = []
+    memory_value = "sqlite-memory-restart-sentinel"
+
+    class PlanningContext:
+        recovery_prefix = ""
+
+        def to_mapping(self):
+            return {"objective": "Verify restart delivery"}
 
     class FakePlanner:
         def invoke_structured(self, prompt, task):
             seen_prompts.append(prompt)
             return {"schema_version": 1, "decision": "CONTINUE", "reason": "ok"}
+
+        def plan_initial(self, context):
+            seen_prompts.append(context.recovery_prefix)
+            return "planned"
+
+    from agentflow.prompt_cache import PersistentHierarchicalMemory
+    PersistentHierarchicalMemory(db_path, "proj-restart").put(
+        "durable", "restart guidance", {"decision": memory_value}, provenance="test-fixture")
+    ctx = rehydrate_orchestrator_context(db_path, "req-restart", max_completed_tasks=1)
+    assert ctx["durable_memory"][0]["value"]["decision"] == memory_value
 
     restarted = JournaledOrchestrator(RoleCallJournal(db_path), "req-restart", FakePlanner(), rehydrated_context=ctx)
     assert restarted.binding_generation == 1
@@ -219,6 +313,14 @@ def test_recovery_prefix_rejects_corrupt_digest_and_restart_delivers_context_to_
     assert len(seen_prompts) == 1
     assert "Verify restart delivery" in seen_prompts[0]
     assert "Keep invariants" in seen_prompts[0]
+    assert restarted.plan_initial(PlanningContext()) == "planned"
+    assert memory_value in seen_prompts[-1]
+    with sqlite3.connect(db_path) as db:
+        journal_input = db.execute(
+            "SELECT input_json FROM role_calls WHERE request_id=? AND kind='initial_plan'",
+            ("req-restart",),
+        ).fetchone()[0]
+    assert memory_value not in journal_input
 
 
 def test_concurrent_transfer_orchestrator_fences_second_caller(tmp_path: Path):

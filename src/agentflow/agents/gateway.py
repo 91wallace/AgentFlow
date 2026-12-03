@@ -79,12 +79,18 @@ class EventKind(str, Enum):
 class InferenceMessage:
     role: str
     content: str
+    tool_call_id: str = ""
+    tool_calls: tuple[dict, ...] = ()
 
     def __post_init__(self):
         if self.role not in {"system", "user", "assistant", "developer", "tool"}:
             raise ConfigurationError("unsupported message role")
         if type(self.content) is not str:
             raise ConfigurationError("message content must be text")
+        if self.role == "tool" and not self.tool_call_id:
+            raise ConfigurationError("tool result requires a call id")
+        if self.role != "assistant" and self.tool_calls:
+            raise ConfigurationError("only assistant messages may contain tool calls")
 
 
 @dataclass(frozen=True)
@@ -111,9 +117,12 @@ class TokenUsage:
     total_tokens: int | None = None
     unit: str = "tokens"
     provenance: str = "provider"
+    cached_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
 
     def __post_init__(self):
-        for value in (self.input_tokens, self.output_tokens, self.total_tokens):
+        for value in (self.input_tokens, self.output_tokens, self.total_tokens,
+                      self.cached_input_tokens, self.cache_write_input_tokens):
             if value is not None and (type(value) is not int or value < 0):
                 raise ProviderProtocolError("provider usage count is invalid")
 
@@ -162,6 +171,7 @@ class InferenceEvent:
     text: str = ""
     tool_call: ToolProposal | None = None
     stop_reason: StopReason | None = None
+    usage: TokenUsage | None = None
 
 
 @dataclass(frozen=True)
@@ -196,7 +206,15 @@ def _usage(value) -> TokenUsage | None:
         return None
     if type(value) is not dict:
         raise ProviderProtocolError("provider usage is invalid")
-    return TokenUsage(value.get("prompt_tokens"), value.get("completion_tokens"), value.get("total_tokens"))
+    prompt = value.get("prompt_tokens")
+    completion = value.get("completion_tokens")
+    details = value.get("prompt_tokens_details") or value.get("input_tokens_details") or {}
+    cached = (details.get("cached_tokens") if type(details) is dict else None)
+    cache_write = value.get("cache_write_input_tokens")
+    if type(cache_write) is not int:
+        cache_write = None
+    return TokenUsage(prompt, completion, value.get("total_tokens"),
+                      cached_input_tokens=cached, cache_write_input_tokens=cache_write)
 
 
 def _stop(value) -> StopReason:
@@ -221,12 +239,20 @@ class OpenAICompatibleProvider:
     provider_id = "openai_compatible"
     capabilities = frozenset({"chat", "streaming", "usage", "tool_calls"})
 
-    def __init__(self, *, opener=urlopen):
+    def __init__(self, *, opener=urlopen, model: str = "", endpoint: str = "",
+                 api_key_env: str = "", timeout_seconds: float = 60):
         self._opener = opener
+        self.model = model
+        self.endpoint = endpoint
+        self.api_key_env = api_key_env
+        self.timeout_seconds = timeout_seconds
 
     def _payload(self, request: InferenceRequest, stream: bool) -> dict:
         payload = {"model": request.model,
-                   "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+                   "messages": [{"role": m.role, "content": m.content,
+                                 **({"tool_call_id": m.tool_call_id} if m.tool_call_id else {}),
+                                 **({"tool_calls": list(m.tool_calls)} if m.tool_calls else {})}
+                                for m in request.messages],
                    "stream": stream}
         payload.update(dict(request.options))
         if request.tools:
@@ -339,7 +365,7 @@ class OpenAICompatibleProvider:
                 state = tool_parts[index]
                 proposal = ToolProposal(state["id"], state["name"], state["arguments"] or "{}")
                 yield InferenceEvent(EventKind.TOOL_CALL, tool_call=proposal)
-            yield InferenceEvent(EventKind.COMPLETED, stop_reason=stop_reason)
+            yield InferenceEvent(EventKind.COMPLETED, stop_reason=stop_reason, usage=usage)
         finally:
             response.close()
 

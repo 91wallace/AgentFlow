@@ -119,6 +119,19 @@ def test_interpret_requires_structured_success_and_matching_effective_model(tmp_
         subject.interpret(result(tmp_path, json.dumps(init)))
 
 
+def test_interpret_preserves_only_provider_reported_token_and_cache_counts(tmp_path):
+    subject = adapter(tmp_path)
+    init = {"event": "init", "init": {"model": MODEL}}
+    usage = {"input_tokens": 120, "output_tokens": 18, "total_tokens": 138,
+             "cache_read_tokens": 64, "thinking_tokens": 7,
+             "unrecognized_estimate": 999, "cache_write_tokens": "unknown"}
+    terminal = {"event": "result", "result": {"status": "SUCCESS", "usage": usage}}
+    parsed = subject.interpret(result(tmp_path, json.dumps(init) + "\n" + json.dumps(terminal)))
+    assert dict(parsed.provider_token_usage) == {
+        "cache_read_tokens": 64, "input_tokens": 120, "output_tokens": 18,
+        "thinking_tokens": 7, "total_tokens": 138}
+
+
 def test_headless_soft_deny_is_not_confused_with_successful_task(tmp_path):
     subject = adapter(tmp_path)
     payload = json.dumps({"event": "init", "init": {"model": MODEL}}) + "\n" + json.dumps(

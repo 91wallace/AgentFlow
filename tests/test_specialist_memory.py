@@ -109,6 +109,72 @@ def test_runtime_receives_only_relevant_memory_refs(tmp_path):
     assert runtime.context.get_deltas()[0]["key"] == "specialist:frontend-task"
 
 
+def test_runtime_composes_recovered_ase_memory_ccg_and_shared_context(tmp_path):
+    from agentflow.capability_router import CapabilityRouter
+    from agentflow.ccg_integration import CodeGraphService
+    from agentflow.specialist_engine import SpecialistEngine, SpecialistProfile
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "api.py").write_text("def api_contract():\n    return True\n", encoding="utf-8")
+    path = root / ".agentflow" / "state.sqlite3"
+    path.parent.mkdir()
+    apl_store = _completed_store(path, project_path=root)
+    previous_memory = SpecialistMemory(path)
+    experience_id, _ = previous_memory.record_candidate(
+        profile_id="api-review", profile_version=1, project_id=str(root.resolve()),
+        run_id="run-m", task_id="t", problem="API contract review",
+        context_digest="sha256:" + "9" * 64, strategy="inspect api_contract",
+        result="contract review passed", technology="python", scope="project")
+    assert _validated(previous_memory, experience_id, apl_store)
+
+    # A fresh memory instance models a later runtime session reading the same SQLite store.
+    memory = SpecialistMemory(path, evidence_store=apl_store)
+    graph = CodeGraphService(root)
+    graph.index()
+    router = CapabilityRouter.discover([], additional_capabilities=graph.capabilities())
+    engine = SpecialistEngine([SpecialistProfile(
+        "api-review", 1, "code_analysis", ("api_contract",),
+        required_capabilities=("agentflow:ccg:context",))])
+    runtime = AutonomousRuntime(
+        root, "run-current", project_id=str(root.resolve()), config=GlobalConfig(),
+        specialist_engine=engine, specialist_memory=memory,
+        capability_router=router, capability_authorization=lambda *_: True, code_graph=graph)
+    observed = {}
+
+    def runner(_model, task, _key):
+        observed.update(task)
+        return "reviewed"
+
+    result = runtime.execute_tasks([{
+        "task_id": "review-api", "title": "Review API contract",
+        "specialist_profiles": ["api-review"], "technology": "python",
+    }], runner)
+
+    assert result["review-api"] == "completed"
+    assert observed["memory_refs"][0]["experience_id"] == experience_id
+    graph_context = observed["payload"]["code_graph_context"]
+    assert "api_contract" in graph_context["queries"]
+    assert any(node["path"] == "api.py" for node in graph_context["nodes"])
+    deltas = {item["key"]: item["value"] for item in runtime.context.get_deltas()}
+    assert deltas["specialist:review-api"]["references"][0]["experience_id"] == experience_id
+    assert "api_contract" in deltas["codegraph:review-api"]["queries"]
+    assert any(event["payload"].get("authorized") is True for event in runtime.poll_events()
+               if event["event_type"] == "capability_request")
+
+    other_project = tmp_path / "other-project"
+    other_project.mkdir()
+    other_runtime = AutonomousRuntime(
+        other_project, "run-other", project_id=str(other_project.resolve()), config=GlobalConfig(),
+        specialist_engine=engine, specialist_memory=memory,
+        capability_router=router, capability_authorization=lambda *_: True)
+    other_seen = {}
+    assert other_runtime.execute_tasks([{
+        "task_id": "review-other", "specialist_profiles": ["api-review"], "technology": "python",
+    }], lambda _model, task, _key: other_seen.update(task) or "reviewed")["review-other"] == "completed"
+    assert other_seen["memory_refs"] == []
+
+
 def test_versions_conflict_and_evidence_invalidation(tmp_path):
     path = tmp_path / "state.sqlite3"
     store = _completed_store(path)

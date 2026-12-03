@@ -73,6 +73,23 @@ def test_initial_plan_generates_loadable_plan_with_dependent_tasks(tmp_path):
     assert checked["title"] == loaded.specification.title
 
 
+def test_rehydrated_recovery_context_is_forwarded_to_initial_planner(tmp_path):
+    from dataclasses import replace
+    from agentflow.apl.codex_planner import CodexCLIPlannerAdapter
+
+    root = workspace(tmp_path)
+    context = create_context(root, "Continue the authorized project plan")
+    recovery = "Recovery context (authoritative AgentFlow state): durable-memory-sentinel"
+    context = replace(context, recovery_prefix=recovery)
+    planner = object.__new__(CodexCLIPlannerAdapter)
+    planner._initial_plan_with_repair = lambda _context, prompt, *_args, **_kwargs: prompt
+
+    prompt = planner.plan_initial(context)
+
+    assert recovery in prompt
+    assert "durable-memory-sentinel" not in json.dumps(context.to_mapping())
+
+
 def test_empty_inventory_still_blocks_initial_planning(tmp_path):
     root = tmp_path / "empty"
     root.mkdir()
@@ -592,6 +609,36 @@ def test_validation_checks_are_task_focused_and_inspection_skips_pytest(tmp_path
     assert len(selected) == 1
     assert selected[0].arguments == ("-m", "pytest", "-q", "tests/test_observability_v2.py")
     assert selected[0].criterion_ids == ("event-tests",)
+
+
+def test_ati_uses_transitive_python_imports_for_task_test_selection(tmp_path):
+    from agentflow.apl.initial_planning import _task_validation_checks
+
+    root = workspace(tmp_path)
+    (root / "src" / "a.py").parent.mkdir(parents=True, exist_ok=True)
+    (root / "src" / "a.py").write_text("import b\n", encoding="utf-8")
+    (root / "src" / "b.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (root / "tests" / "test_alpha.py").write_text(
+        "import a\ndef test_alpha(): assert a.b.VALUE == 1\n", encoding="utf-8")
+    (root / "tests" / "test_beta.py").write_text(
+        "import b\ndef test_beta(): assert b.VALUE == 1\n", encoding="utf-8")
+    context = create_context(root, "Test alpha and beta behavior")
+    task = {"id": "change-a", "title": "Test alpha and beta behavior", "paths": ["src/a.py"],
+            "acceptance_criteria": [{"id": "alpha-result", "description": "Alpha behavior works."}],
+            "artifact_checks": [{"path": "src/driver.py"}]}
+
+    selected = _task_validation_checks(context.strategy.checks, task,
+                                       context.inventory, root=root)
+
+    assert len(selected) == 1
+    assert "tests/test_alpha.py" in selected[0].arguments
+    assert "tests/test_beta.py" not in selected[0].arguments
+    assert selected[0].criterion_ids == ("alpha-result",)
+
+    conservative = _task_validation_checks(context.strategy.checks, task,
+                                          context.inventory)
+    assert "tests/test_alpha.py" in conservative[0].arguments
+    assert "tests/test_beta.py" in conservative[0].arguments
 
 
 def test_plan_generation_propagates_functional_criterion_ids_without_artifacts(tmp_path):

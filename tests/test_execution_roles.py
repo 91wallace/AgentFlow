@@ -396,6 +396,21 @@ def test_same_agent_roles_use_distinct_processes_and_preserve_structured_results
                      "--executor-agent", "antigravity"]) == 0, capsys.readouterr()
     assert ("antigravity", "implementation") in trace
     assert ("antigravity", "result-decision") in trace
+    request_id = __import__("hashlib").sha256((str(root.resolve()) + "\0" + "Feature").encode()).hexdigest()[:32]
+    expected_context = __import__("agentflow.context_rehydration", fromlist=["rehydrate_orchestrator_context"])
+    with RoleConfigurationStore(root / ".agentflow/state.sqlite3") as store:
+        request_id = store.db.execute("SELECT request_id FROM role_cycle_bindings").fetchone()[0]
+        cycle_id = store.db.execute("SELECT cycle_id FROM role_cycle_bindings WHERE request_id=?",
+                                    (request_id,)).fetchone()[0]
+    memory = __import__("agentflow.prompt_cache", fromlist=["PersistentHierarchicalMemory"])
+    memory.PersistentHierarchicalMemory(root / ".agentflow/state.sqlite3", "project").put(
+        "durable", "test-runtime-memory", {"decision": "persistent", "objective": "Feature"},
+        provenance="test-fixture")
+    rehydrated = expected_context.rehydrate_orchestrator_context(
+        root / ".agentflow/state.sqlite3", request_id,
+        project_id="project", run_id=cycle_id)
+    assert rehydrated["durable_memory"][0]["key"] == "test-runtime-memory"
+    assert rehydrated["tasks"]["completed"]
     with RoleConfigurationStore(root / ".agentflow/state.sqlite3") as store:
         for encoded, in store.db.execute("SELECT outcome_json FROM apl_authorized_run_tasks"):
             receipt = json.loads(encoded)["evidence"][0]
@@ -604,3 +619,22 @@ def test_journaled_orchestrator_recovers_same_result_decision_without_redispatch
     stale = JournaledOrchestrator(journal, request_id, codex, binding_generation=0)
     with pytest.raises(ConflictError, match="fenced"):
         stale._call("result_decision", {"cycle_id": request_id}, lambda: pytest.fail("stale orchestrator dispatched"))
+
+
+def test_objective_run_role_request_persists_workspace_memory_scope(tmp_path, monkeypatch, capsys):
+    from agentflow.apl.initial_planning import create_context
+
+    root = workspace(tmp_path)
+    objective = "Inspect isolated project memory scope"
+    data = proposed(create_context(root, objective))
+    monkeypatch.setattr("agentflow.agents.factory.create_registry",
+                        lambda: fake_registry(data, []))
+    args = ["run", objective, "--path", str(root),
+            "--orchestrator-agent", "antigravity", "--executor-agent", "gemini",
+            "--reviewer-agent", "antigravity", "--review-mode", "off",
+            "--configure-only", "--invoker-agent", "codex"]
+
+    assert cli.main(args) == 0, capsys.readouterr()
+    with RoleConfigurationStore(root / ".agentflow/state.sqlite3") as store:
+        encoded, = store.db.execute("SELECT input_json FROM role_requests").fetchone()
+    assert json.loads(encoded)["project_id"] == str(root.resolve())

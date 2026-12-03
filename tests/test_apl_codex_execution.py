@@ -27,7 +27,8 @@ class Adapter:
                            "unknown", request.policy.approval)
 
     def collect_result(self, result):
-        return AgentResult(result.status, "Codex turn completed", (), "codex", "test", "selected")
+        return AgentResult(result.status, "Codex turn completed", (), "codex", "test", "selected",
+                           (("input_tokens", 10), ("output_tokens", 2), ("cache_read_tokens", 7)))
 
     @staticmethod
     def normalize_state(status):
@@ -161,6 +162,9 @@ def test_authorized_controller_uses_existing_codex_adapter_runtime_and_persists_
     assert receipt["invocation"]["requested_profile"] == "codex_exec_ephemeral"
     assert receipt["invocation"]["session_status"] == "unverified"
     assert receipt["invocation"]["event_types"] == ["item.completed", "turn.completed"]
+    assert receipt["provider_token_usage"] == {
+        "input_tokens": 10, "output_tokens": 2, "cache_read_tokens": 7}
+    assert receipt["token_usage_source"] == "provider_result_event"
 
 
 def test_codex_invocation_evidence_hashes_session_and_omits_event_content(tmp_path):
@@ -372,26 +376,34 @@ def test_plan_gate_acceptance_verifier_requires_independent_gate_and_persists_ev
     root = tmp_path / "workspace"
     (root / "src").mkdir(parents=True)
     (root / "src" / "module.py").write_text("def answer(): return 42\n", encoding="utf-8")
+    control = root / ".agentflow"
+    control.mkdir()
+    ati_database = control / "state.sqlite3"
+    ati_database.touch()
     criteria = (Criterion("criterion-a", "answer returns 42"),)
     gate = GateDefinition("gate-a", 1, ("criterion-a",), "verify-a")
     command = AllowlistedCommand(
         "verify-a", "windows" if os.name == "nt" else "linux",
         str(tmp_path / "synthetic-validator.exe"), "sha256:" + "a" * 64,
-        ("--gate", "{gate_id}", "--revision", "{definition_revision}",
-         "--snapshot", "{snapshot_digest}"), "snapshot", "test-v1")
+        ("-m", "agentflow.validation.objective_gate", "--gate", "{gate_id}",
+         "--revision", "{definition_revision}", "--snapshot", "{snapshot_digest}"),
+        "snapshot", "test-v1")
     task = Task("job-a", "verify", "", criteria, gates=(gate,))
     plan = Plan(Specification("project", "title", "objective", criteria,
                               (command,)), (task,), ("job-a",), "spec", "tasks",
                 gate_order=("gate-a",))
 
     class Runtime:
+        arguments = ()
+
         def inspect_capabilities(self, profile):
             return RuntimeCapabilities(profile, "synthetic-runtime", "1", (
                 RuntimeCapability("network_none", CapabilityState.ENFORCED),))
 
         def run(self, request, cancellation, on_spawn, on_probe):
+            self.arguments = request.arguments
             gate_id, revision, snapshot_digest = (
-                request.arguments[1], request.arguments[3], request.arguments[5])
+                request.arguments[3], request.arguments[5], request.arguments[7])
             report = {"schema_version": 1, "gate_id": gate_id,
                       "definition_revision": int(revision), "snapshot_digest": snapshot_digest,
                       "status": "declared", "evidence": [{
@@ -409,9 +421,11 @@ def test_plan_gate_acceptance_verifier_requires_independent_gate_and_persists_ev
                 len(raw), 0, False, self.inspect_capabilities(RuntimeProfile.LOCAL_EXPLICIT),
                 process_stopped=True, logs_sanitized=True)
 
+    runtime = Runtime()
     verifier = PlanGateAcceptanceVerifier(
         plan=plan, workspace=root, authorized_scope=("src",),
-        evidence_directory=tmp_path / "persistent-evidence", runtime=Runtime())
+        evidence_directory=control / "acceptance-evidence", runtime=runtime,
+        ati_database=ati_database)
     job = JobProposal("job-a", "verify", (), ("src",), ("criterion-a",))
     outcome = ExecutionOutcome("succeeded", "executor says complete", ({
         "kind": "codex_process_receipt", "operation_id": "apl-op-" + "a" * 32,
@@ -425,3 +439,4 @@ def test_plan_gate_acceptance_verifier_requires_independent_gate_and_persists_ev
     assert proof["artifacts_status"] == "verified_by_acceptance_gates"
     assert proof["criteria_status"] == "PASS" and proof["work_status"] == "approved"
     assert proof["gate_receipts"][0]["snapshot_digest"].startswith("sha256:")
+    assert runtime.arguments[-2:] == ("--ati-db", str(ati_database.resolve()))

@@ -9,17 +9,162 @@ from pathlib import Path
 from agentflow.validation.objective_gate import _run_check
 
 
-def run_gate(root, *, checks, artifacts, criteria=("criterion-one",)):
+def run_gate(root, *, checks, artifacts, criteria=("criterion-one",),
+             snapshot_digest="sha256:" + "a" * 64, ati_db=None):
     module_root = Path(__file__).resolve().parents[1] / "src"
     env = {**os.environ, "PYTHONPATH": str(module_root)}
-    return subprocess.run([
+    command = [
         sys.executable, "-m", "agentflow.validation.objective_gate",
         "--gate-id", "gate-test", "--definition-revision", "1",
-        "--snapshot-digest", "sha256:" + "a" * 64,
+        "--snapshot-digest", snapshot_digest,
         "--criteria-json", json.dumps(list(criteria)),
         "--checks-json", json.dumps(checks),
         "--artifacts-json", json.dumps(artifacts),
-    ], cwd=root, env=env, capture_output=True, text=True, timeout=30)
+    ]
+    if ati_db is not None:
+        command.extend(("--ati-db", str(ati_db)))
+    return subprocess.run(command, cwd=root, env=env, capture_output=True,
+                          text=True, timeout=30)
+
+
+def test_objective_gate_reuses_only_exact_ati_evidence(tmp_path):
+    control = tmp_path / ".agentflow"
+    control.mkdir()
+    (control / "state.sqlite3").touch()
+    counter = tmp_path / "counter.txt"
+    runner = tmp_path / "check.py"
+    runner.write_text(
+        "from pathlib import Path\n"
+        f"counter = Path({str(counter)!r})\n"
+        "counter.write_text(str(int(counter.read_text()) + 1) if counter.exists() else '1')\n",
+        encoding="utf-8")
+    check = {"id": "functional", "label": "synthetic functional check",
+             "executable": str(Path(sys.executable).resolve()),
+             "sha256": "sha256:" + hashlib.sha256(Path(sys.executable).resolve().read_bytes()).hexdigest(),
+             "arguments": [str(runner)], "version": "test-v1", "package_directory": "",
+             "script_name": "", "script_sha256": "", "criterion_ids": ["criterion-one"]}
+    artifacts = [{"criterion_id": "criterion-two", "path": "check.py",
+                  "kind": "exists", "expected": ""}]
+    first = run_gate(tmp_path, checks=[check], artifacts=artifacts,
+                     criteria=("criterion-one", "criterion-two"))
+    assert first.returncode == 0, first.stderr
+    first_evidence = json.loads(first.stdout)["evidence"]
+    assert "ATI executed: functional" in first_evidence[0]["summary"]
+
+    repeated = run_gate(tmp_path, checks=[check], artifacts=artifacts,
+                        criteria=("criterion-one", "criterion-two"))
+    assert repeated.returncode == 0, repeated.stderr
+    repeated_evidence = json.loads(repeated.stdout)["evidence"]
+    assert "ATI reused: functional" in repeated_evidence[0]["summary"]
+    assert counter.read_text(encoding="utf-8") == "1"
+
+    changed_snapshot = run_gate(tmp_path, checks=[check], artifacts=artifacts,
+                                criteria=("criterion-one", "criterion-two"),
+                                snapshot_digest="sha256:" + "b" * 64)
+    assert changed_snapshot.returncode == 0, changed_snapshot.stderr
+    changed_snapshot_evidence = json.loads(changed_snapshot.stdout)["evidence"]
+    assert "ATI executed: functional" in changed_snapshot_evidence[0]["summary"]
+    assert counter.read_text(encoding="utf-8") == "2"
+
+    changed_check = {**check, "version": "test-v2"}
+    changed_definition = run_gate(tmp_path, checks=[changed_check], artifacts=artifacts,
+                                  criteria=("criterion-one", "criterion-two"),
+                                  snapshot_digest="sha256:" + "b" * 64)
+    assert changed_definition.returncode == 0, changed_definition.stderr
+    changed_definition_evidence = json.loads(changed_definition.stdout)["evidence"]
+    assert "ATI executed: functional" in changed_definition_evidence[0]["summary"]
+    assert counter.read_text(encoding="utf-8") == "3"
+
+
+def test_objective_gate_reuses_unaffected_scope_and_invalidates_changed_dependencies(tmp_path):
+    control = tmp_path / ".agentflow"
+    control.mkdir()
+    (control / "state.sqlite3").touch()
+    source = tmp_path / "src.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    unrelated = tmp_path / "unrelated.py"
+    unrelated.write_text("other = 1\n", encoding="utf-8")
+    counter = tmp_path / "counter.txt"
+    runner = tmp_path / "check.py"
+    runner.write_text(
+        "from pathlib import Path\n"
+        f"counter = Path({str(counter)!r})\n"
+        "counter.write_text(str(int(counter.read_text()) + 1) if counter.exists() else '1')\n",
+        encoding="utf-8")
+    executable = Path(sys.executable).resolve()
+    check = {"id": "scoped", "label": "scoped synthetic check",
+             "executable": str(executable),
+             "sha256": "sha256:" + hashlib.sha256(executable.read_bytes()).hexdigest(),
+             "arguments": [str(runner)], "version": "test-v1", "package_directory": "",
+             "script_name": "", "script_sha256": "", "criterion_ids": ["criterion-one"],
+             "dependency_paths": ["check.py", "src.py"]}
+    artifacts = [{"criterion_id": "criterion-two", "path": "src.py",
+                  "kind": "exists", "expected": ""}]
+    first = run_gate(tmp_path, checks=[check], artifacts=artifacts,
+                     criteria=("criterion-one", "criterion-two"))
+    assert first.returncode == 0, first.stderr
+    unrelated.write_text("other = 2\n", encoding="utf-8")
+    same_scope = run_gate(tmp_path, checks=[check], artifacts=artifacts,
+                          criteria=("criterion-one", "criterion-two"),
+                          snapshot_digest="sha256:" + "b" * 64)
+    assert same_scope.returncode == 0, same_scope.stderr
+    assert "ATI reused: scoped" in json.loads(same_scope.stdout)["evidence"][0]["summary"]
+    assert counter.read_text(encoding="utf-8") == "1"
+
+    source.write_text("value = 2\n", encoding="utf-8")
+    affected_scope = run_gate(tmp_path, checks=[check], artifacts=artifacts,
+                              criteria=("criterion-one", "criterion-two"),
+                              snapshot_digest="sha256:" + "c" * 64)
+    assert affected_scope.returncode == 0, affected_scope.stderr
+    summary = json.loads(affected_scope.stdout)["evidence"][0]["summary"]
+    assert "ATI executed: scoped" in summary
+    assert "ATI invalidated: scoped" in summary
+    assert counter.read_text(encoding="utf-8") == "2"
+
+
+def test_objective_gate_persists_ati_in_workspace_database_outside_snapshot(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    control = tmp_path / ".agentflow"
+    control.mkdir()
+    database = control / "state.sqlite3"
+    database.touch()
+    source = snapshot / "src.py"
+    test = snapshot / "test_src.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    test.write_text("assert True\n", encoding="utf-8")
+    counter = tmp_path / "counter.txt"
+    runner = snapshot / "check.py"
+    runner.write_text(
+        "from pathlib import Path\n"
+        f"counter = Path({str(counter)!r})\n"
+        "counter.write_text(str(int(counter.read_text()) + 1) if counter.exists() else '1')\n",
+        encoding="utf-8")
+    executable = Path(sys.executable).resolve()
+    check = {"id": "persistent", "label": "persistent synthetic check",
+             "executable": str(executable),
+             "sha256": "sha256:" + hashlib.sha256(executable.read_bytes()).hexdigest(),
+             "arguments": [str(runner)], "version": "test-v1", "package_directory": "",
+             "script_name": "", "script_sha256": "", "criterion_ids": ["criterion-one"],
+             "dependency_paths": ["src.py", "test_src.py"]}
+    kwargs = {"checks": [check], "artifacts": [], "ati_db": database}
+    first = run_gate(snapshot, **kwargs)
+    assert first.returncode == 0, first.stderr
+    assert "ATI executed: persistent" in json.loads(first.stdout)["evidence"][0]["summary"]
+    second = run_gate(snapshot, **kwargs)
+    assert second.returncode == 0, second.stderr
+    assert "ATI reused: persistent" in json.loads(second.stdout)["evidence"][0]["summary"]
+    assert counter.read_text(encoding="utf-8") == "1"
+
+    source.write_text("value = 2\n", encoding="utf-8")
+    changed = run_gate(snapshot, **kwargs)
+    assert changed.returncode == 0, changed.stderr
+    summary = json.loads(changed.stdout)["evidence"][0]["summary"]
+    assert "ATI executed: persistent" in summary
+    assert "ATI invalidated: persistent" in summary
+    assert counter.read_text(encoding="utf-8") == "2"
+
+
 
 
 def test_idle_timeout_records_uncertain_effects_and_stops_process(tmp_path):

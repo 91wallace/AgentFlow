@@ -170,13 +170,26 @@ class PlanGateAcceptanceVerifier:
 
     def __init__(self, *, plan, workspace: Path, authorized_scope: tuple[str, ...],
                  evidence_directory: Path, runtime=None, allow_unconfined_network=False,
-                 max_snapshot_bytes: int = 1024**3):
+                 max_snapshot_bytes: int = 1024**3, ati_database: Path | None = None):
         if (not workspace.is_absolute() or not authorized_scope
                 or type(allow_unconfined_network) is not bool
                 or type(max_snapshot_bytes) is not int or max_snapshot_bytes < 1):
             raise ValueError("acceptance_verifier_configuration_invalid")
         self.plan, self.workspace = plan, workspace.resolve(strict=True)
         self.scope, self.evidence_directory = tuple(authorized_scope), evidence_directory
+        raw_ati_database = Path(ati_database) if ati_database is not None else None
+        if raw_ati_database is not None and raw_ati_database.is_symlink():
+            raise ValueError("acceptance_ati_database_symlink_forbidden")
+        self.ati_database = raw_ati_database.resolve(strict=False) if raw_ati_database is not None else None
+        if self.ati_database is not None:
+            raw_control_root = self.evidence_directory.parent
+            if raw_control_root.is_symlink():
+                raise ValueError("acceptance_ati_control_root_symlink_forbidden")
+            control_root = raw_control_root.resolve(strict=False)
+            if (self.ati_database.name != "state.sqlite3"
+                    or self.ati_database.parent != control_root
+                    or self.ati_database.is_symlink()):
+                raise ValueError("acceptance_ati_database_must_be_workspace_state")
         self.allow_unconfined_network = allow_unconfined_network
         self.max_snapshot_bytes = max_snapshot_bytes
         if runtime is None:
@@ -312,6 +325,9 @@ class PlanGateAcceptanceVerifier:
                                  "{snapshot_digest}": snapshot_digest}
                 arguments = tuple(substitutions.get(value, value)
                                   for value in command.arguments)
+                if (self.ati_database is not None
+                        and "agentflow.validation.objective_gate" in arguments):
+                    arguments += ("--ati-db", str(self.ati_database))
                 cwd = snapshot_path if command.working_directory == "snapshot" else gate_output
                 limits = RuntimeLimits(timeout_seconds=gate.timeout_seconds,
                                         output_bytes=gate.output_limit_bytes)
@@ -670,6 +686,9 @@ class AuthorizedJobExecutor:
             "stderr_path": str(result.stderr_path),
             "provider_id": agent_result.effective_provider_id,
             "model_id": agent_result.effective_model_id,
+            **({"provider_token_usage": dict(agent_result.provider_token_usage),
+                "token_usage_source": "provider_result_event"}
+               if agent_result.provider_token_usage else {}),
             "workspace_identity_digest": actual_digest,
             **({"invocation": _codex_process_evidence(result.stdout_path, spec, request)}
                if grant.executor_id == "codex" else {}),

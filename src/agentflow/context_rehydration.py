@@ -8,9 +8,14 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from .prompt_cache import HierarchicalMemory
+from .prompt_cache import HierarchicalMemory, PersistentHierarchicalMemory
 from .shared_context import SharedContextRegistry
 from .state.roles import RoleConfigurationStore, digest, request_input
+
+
+def workspace_project_id(workspace_root: Path | str) -> str:
+    """Use the existing canonical workspace path as its isolated memory project ID."""
+    return str(Path(workspace_root).resolve(strict=True))
 
 
 def _latest_shared_context(db_path: Path, project_id: str | None, run_id: str | None) -> dict[str, Any]:
@@ -21,6 +26,23 @@ def _latest_shared_context(db_path: Path, project_id: str | None, run_id: str | 
     for delta in registry.get_deltas(0):
         latest[delta["key"]] = delta["value"]
     return latest
+
+
+def _bound_cycle_id(db_path: Path, request_id: str) -> str | None:
+    if not db_path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='role_cycle_bindings'"
+            ).fetchone()
+            if not table:
+                return None
+            row = db.execute("SELECT cycle_id FROM role_cycle_bindings WHERE request_id=?",
+                             (request_id,)).fetchone()
+            return row[0] if row else None
+    except sqlite3.Error:
+        return None
 
 
 def _role_journal_summary(db_path: Path, request_id: str, max_completed: int) -> dict[str, Any]:
@@ -109,6 +131,10 @@ def rehydrate_orchestrator_context(
     """Reconstruct selective, bounded context for a substitute orchestrator or model."""
     state_path = Path(state_path)
     req_input = request_input(state_path, request_id)
+    project_id = project_id or req_input.get("project_id")
+    if project_id is not None and (type(project_id) is not str or not project_id.strip()):
+        raise ValueError("rehydrated_context_project_id_invalid")
+    run_id = run_id or _bound_cycle_id(state_path, request_id)
     with RoleConfigurationStore(state_path) as store:
         generation, binding = store.orchestrator_state(request_id)
         effective_roles = store.effective_configuration(request_id)
@@ -116,6 +142,21 @@ def rehydrate_orchestrator_context(
     journal = _role_journal_summary(state_path, request_id, max_completed_tasks)
     apl_tasks = _apl_task_summary(state_path, request_id)
     shared = _latest_shared_context(state_path, project_id, run_id)
+    memory_query = json.dumps({
+        "objective": req_input.get("objective", ""),
+        "mandatory_instructions": req_input.get("mandatory_instructions", ()),
+        "requirements": req_input.get("requirements", ()),
+        "acceptance_criteria": req_input.get("acceptance_criteria", ()),
+        "plan": req_input.get("plan", {}),
+        "tasks": req_input.get("active_tasks", ()),
+        "changes": req_input.get("changes", ()),
+    }, ensure_ascii=False, sort_keys=True)
+    durable_memory = (
+        PersistentHierarchicalMemory(state_path, project_id).query_relevant(
+            memory_query, tier="durable", limit=8)
+        if project_id and state_path.is_file()
+        else []
+    )
 
     raw_completed = apl_tasks["completed"] if apl_tasks["completed"] else journal["completed"]
     memory = HierarchicalMemory(
@@ -139,6 +180,8 @@ def rehydrate_orchestrator_context(
     payload: dict[str, Any] = {
         "schema_version": 1,
         "request_id": request_id,
+        "project_id": project_id,
+        "run_id": run_id,
         "generation": generation,
         "orchestrator_binding": {
             "agent_id": binding.agent_id,
@@ -165,6 +208,7 @@ def rehydrate_orchestrator_context(
             "transfer_policy": req_input.get("orchestrator_transfer_policy", {}),
         },
         "shared_context": shared,
+        "durable_memory": durable_memory,
     }
     payload["context_digest"] = digest(payload)
     return payload

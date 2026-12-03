@@ -113,6 +113,17 @@ class AgentResult:
     effective_provider_id: str = "unknown"
     effective_model_id: str = "unknown"
     selection_status: str = "unknown"
+    provider_token_usage: tuple[tuple[str, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        allowed = {"input_tokens", "output_tokens", "total_tokens", "thinking_tokens",
+                   "cached_input_tokens", "cache_write_input_tokens", "cache_read_tokens",
+                   "cache_write_tokens"}
+        names = [name for name, _ in self.provider_token_usage]
+        if (len(names) != len(set(names))
+                or any(name not in allowed or type(value) is not int or value < 0
+                       for name, value in self.provider_token_usage)):
+            raise ExecutionError("provider token usage receipt is invalid")
 
 
 class AgentAdapter(Protocol):

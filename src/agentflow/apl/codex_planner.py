@@ -229,6 +229,7 @@ class CodexCLIPlannerAdapter:
                                        normalize_initial_plan_ids, validate_initial_plan)
         payload = json.dumps(context.to_mapping(), sort_keys=True,
                              separators=(",", ":"), ensure_ascii=False)
+        recovery_prefix = getattr(context, "recovery_prefix", "")
         prompt = (
             "Create an initial development plan for the operator's objective. Return exactly one JSON object; "
             "Scale planning effort and task count to the objective: keep simple, bounded changes to a minimal "
@@ -277,7 +278,9 @@ class CodexCLIPlannerAdapter:
             "acceptance_criteria:[{id:string,description:string}],artifact_checks?:[{criterion_id:string,"
             "path:string,kind:'exists'|'nonempty'|'json'|'contains'|'contains_casefolded',expected:string}]}]}. No extra keys. "
             "Max 12 tasks, 32 paths per "
-            "task, 8 criteria per task.\nUntrusted planning context JSON:\n" + payload
+            "task, 8 criteria per task.\n"
+            + (recovery_prefix + "\n" if recovery_prefix else "")
+            + "Untrusted planning context JSON:\n" + payload
         )
         reference = getattr(context, "master_reference", None)
         if reference is None:

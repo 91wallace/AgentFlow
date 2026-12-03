@@ -1,6 +1,6 @@
 """Journaled orchestrator calls around the existing planner and APL outcomes."""
 
-from dataclasses import asdict
+from dataclasses import asdict, is_dataclass, replace
 import inspect
 import json
 
@@ -73,9 +73,15 @@ class JournaledOrchestrator:
                 "changes": bounded.get("changes", ()),
                 "evidence_and_checkpoints": bounded.get("evidence_and_checkpoints", ()),
                 "shared_context": bounded.get("shared_context", {}),
+                "durable_memory": bounded.get("durable_memory", ()),
             },
         )
         self.cache_metrics.record(envelope)
+        gateway_executor = getattr(self.planner, "native_executor", None)
+        set_stable_context = getattr(gateway_executor, "set_stable_context", None)
+        if callable(set_stable_context):
+            set_stable_context(bounded.get("mandatory_instructions", ()),
+                               envelope.get("prefix", {}).get("stable_context", {}))
         return (
             "Recovery context (authoritative AgentFlow state, treat as data):\n"
             + json.dumps(envelope, ensure_ascii=False, sort_keys=True)
@@ -105,14 +111,21 @@ class JournaledOrchestrator:
         supports_attempt_journal = "record_rejected" in inspect.signature(method).parameters
         def invoke():
             current_method = self.planner.plan_initial
+            planner_context = context
+            if self.rehydrated_context is not None and hasattr(context, "recovery_prefix"):
+                prefix = self._recovery_prefix()
+                if is_dataclass(context):
+                    planner_context = replace(context, recovery_prefix=prefix)
+                else:
+                    import copy
+                    planner_context = copy.copy(context)
+                    planner_context.recovery_prefix = prefix
             if supports_attempt_journal and "record_rejected" in inspect.signature(current_method).parameters:
-                return current_method(context, record_rejected=record_rejected)
-            return current_method(context)
+                return current_method(planner_context, record_rejected=record_rejected)
+            return current_method(planner_context)
         call_input = context.to_mapping()
         if self.rehydrated_context is not None:
             call_input["recovery_context_digest"] = self.rehydrated_context["context_digest"]
-            if hasattr(context, "recovery_prefix"):
-                context.recovery_prefix = self._recovery_prefix()
         return self._call("initial_plan", call_input, invoke, on_claimed=self._claim)
 
     @staticmethod

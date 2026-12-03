@@ -38,6 +38,7 @@ def _validate_check(check: object) -> dict:
     fields = {"id", "label", "executable", "sha256", "arguments", "version",
               "package_directory", "script_name", "script_sha256"}
     optional = {"timeout_seconds", "idle_timeout_seconds", "criterion_ids"}
+    optional.add("dependency_paths")
     if not isinstance(check, dict) or not fields <= set(check) or set(check) - fields - optional:
         raise ValueError("project_check_schema_invalid")
     executable = check["executable"]
@@ -79,12 +80,20 @@ def _validate_check(check: object) -> dict:
             or any(type(item) is not str or not item for item in criterion_ids)
             or len(criterion_ids) != len(set(criterion_ids))):
         raise ValueError("project_check_criterion_ids_invalid")
+    dependency_paths = check.get("dependency_paths", [])
+    if (not isinstance(dependency_paths, list)
+            or any(type(item) is not str or not item or "\\" in item
+                   or PurePosixPath(item).is_absolute() or ".." in PurePosixPath(item).parts
+                   for item in dependency_paths)
+            or len(dependency_paths) != len(set(dependency_paths))):
+        raise ValueError("project_check_dependency_paths_invalid")
     timeout = check.get("timeout_seconds", 600)
     idle_timeout = check.get("idle_timeout_seconds", 180)
     if (type(timeout) is not int or not 1 <= timeout <= 1800
             or type(idle_timeout) is not int or not 1 <= idle_timeout <= timeout):
         raise ValueError("project_check_timeout_invalid")
-    return {**check, "criterion_ids": criterion_ids, "timeout_seconds": timeout,
+    return {**check, "criterion_ids": criterion_ids, "dependency_paths": dependency_paths,
+            "timeout_seconds": timeout,
             "idle_timeout_seconds": idle_timeout, "path": path}
 
 
@@ -163,6 +172,22 @@ def _failure_diagnostic(kind: str, *, check_id: str = "", effects=(), details=No
     sys.stderr.write("AGENTFLOW_GATE_DIAGNOSTIC:" + json.dumps(
         value, sort_keys=True, separators=(",", ":")) + "\n")
     sys.stderr.flush()
+
+
+def _ati_identity(snapshot_digest: str, check: dict, root: Path) -> tuple[str, str, str]:
+    """Bind reusable evidence to the immutable source snapshot and full check contract."""
+    from .ati import _scope_digest
+    check_contract = {key: value for key, value in check.items() if key != "path"}
+    encoded = json.dumps(check_contract, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False).encode("utf-8")
+    test_digest = "sha256:" + hashlib.sha256(encoded).hexdigest()
+    dependencies = check.get("dependency_paths") or ()
+    source_digest = (_scope_digest(dependencies, root) if dependencies else
+                     "sha256:" + hashlib.sha256(snapshot_digest.encode("utf-8")).hexdigest())
+    scope_digest = "sha256:" + hashlib.sha256(
+        json.dumps([source_digest, test_digest], separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+    return scope_digest, source_digest, test_digest
 
 
 def _cpu_progress(pid: int) -> tuple[int, int] | None:
@@ -329,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checks-b64")
     parser.add_argument("--artifacts-json")
     parser.add_argument("--artifacts-b64")
+    parser.add_argument("--ati-db")
     args = parser.parse_args(argv)
     try:
         criteria = _json_list(args.criteria_json, "criteria")
@@ -362,6 +388,18 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path.cwd().resolve(strict=True)
     check_results = []
+    check_execution = []
+    state_db = Path(args.ati_db) if args.ati_db else root / ".agentflow" / "state.sqlite3"
+    if args.ati_db:
+        if (not state_db.is_absolute() or state_db.name != "state.sqlite3"
+                or state_db.is_symlink() or not state_db.parent.is_dir()
+                or state_db.parent.is_symlink()):
+            return 65
+    try:
+        from .ati import AdaptiveTestIntelligence
+        ati = AdaptiveTestIntelligence(state_db) if state_db.is_file() else None
+    except Exception:
+        ati = None
     for check in checks:
         if not _verify_npm_script_binding(root, check):
             return 65
@@ -373,16 +411,60 @@ def main(argv: list[str] | None = None) -> int:
                 return 69
             if root != cwd and root not in cwd.parents:
                 return 65
-        try:
-            returncode, timeout = _run_check(check, cwd)
-        except OSError:
-            return 69
+        scope_digest, source_digest, test_digest = _ati_identity(args.snapshot_digest, check, root)
+        cached = None
+        if ati is not None:
+            try:
+                cached = ati.valid_cached_result(
+                    scope_digest, check["id"], source_digest=source_digest,
+                    test_digest=test_digest)
+            except Exception:
+                cached = None
+        if cached is not None:
+            returncode, timeout = cached["exit_code"], None
+            check_execution.append({"check_id": check["id"], "status": "reused",
+                                   "source_digest": source_digest,
+                                   "test_digest": test_digest,
+                                   "provenance": cached["provenance"]})
+        else:
+            invalidated = []
+            if ati is not None and check.get("dependency_paths"):
+                try:
+                    invalidated = ati.invalidated_evidence(
+                        check["id"], source_digest=source_digest, test_digest=test_digest)
+                except Exception:
+                    invalidated = []
+            try:
+                returncode, timeout = _run_check(check, cwd)
+            except OSError:
+                return 69
+            check_execution.append({"check_id": check["id"], "status": "executed",
+                                   "source_digest": source_digest,
+                                   "test_digest": test_digest,
+                                   **({"invalidated": invalidated} if invalidated else {})})
         if timeout:
             _failure_diagnostic("check_timeout", check_id=check["id"], details=timeout)
             return 70 if timeout["timeout_kind"] == "process_timeout" else 71
         check_results.append((check["id"], returncode))
+        if ati is not None and cached is None:
+            try:
+                ati.record_result(scope_digest, check["id"],
+                                  "passed" if returncode == 0 else "failed",
+                                  returncode if returncode is not None else 1,
+                                  source_digest=source_digest, test_digest=test_digest,
+                                  provenance={"gate_id": args.gate_id,
+                                              "definition_revision": args.definition_revision,
+                                              "check_id": check["id"]})
+            except Exception:
+                pass
         if returncode != 0:
-            _failure_diagnostic("check_failed", check_id=check["id"])
+            from .runtime import classify_pytest_exit_code
+            _failure_diagnostic(
+                "check_failed",
+                check_id=check["id"],
+                details={"exit_code": returncode,
+                         "exit_classification": classify_pytest_exit_code(returncode or 1)},
+            )
             return returncode or 1
 
     if not check_results and not artifacts:
@@ -423,6 +505,13 @@ def main(argv: list[str] | None = None) -> int:
             sources.append(f"artifact: {objective_summary}")
         if related_checks:
             sources.append("functional checks passed: " + ", ".join(related_checks))
+            for state in ("executed", "reused", "invalidated"):
+                state_ids = [item["check_id"] for item in check_execution
+                             if ((item["status"] == state)
+                                 or (state == "invalidated" and item.get("invalidated")))
+                             and item["check_id"] in related_checks]
+                if state_ids:
+                    sources.append("ATI " + state + ": " + ", ".join(state_ids))
         criterion_source = "objective criterion evidence (" + "; ".join(sources) + ")"
         summary = criterion_source[:512]
         evidence.append({"criterion_id": criterion, "status": "declared", "summary": summary})

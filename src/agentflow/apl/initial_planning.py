@@ -7,6 +7,7 @@ are selected locally and are never accepted from planner output.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import ast
 import base64
 import hashlib
 import importlib.util
@@ -43,6 +44,7 @@ class ValidationCheck:
     timeout_seconds: int = 600
     idle_timeout_seconds: int = 180
     criterion_ids: tuple[str, ...] = ()
+    dependency_paths: tuple[str, ...] = ()
 
     def to_mapping(self) -> dict[str, Any]:
         result = {"id": self.check_id, "label": self.label,
@@ -54,6 +56,8 @@ class ValidationCheck:
                 "idle_timeout_seconds": self.idle_timeout_seconds}
         if self.criterion_ids:
             result["criterion_ids"] = list(self.criterion_ids)
+        if self.dependency_paths:
+            result["dependency_paths"] = list(self.dependency_paths)
         return result
 
 
@@ -83,6 +87,7 @@ class InitialPlanningContext:
     candidate_files: tuple[str, ...] = ()
     relevant_context: tuple[dict[str, str], ...] = ()
     code_graph_context: dict[str, Any] | None = None
+    recovery_prefix: str = ""
 
     def to_mapping(self) -> dict[str, Any]:
         return {
@@ -793,6 +798,72 @@ def _documentation_only_task(task: dict) -> bool:
                ("/" not in path and path.endswith(prose_suffixes)) for path in paths)
 
 
+def _python_dependency_graph(root: Path, inventory: tuple[str, ...]) -> tuple[dict[str, list[str]], bool]:
+    """Map local Python imports for ATI; return uncertain when static edges are incomplete."""
+    module_paths: dict[str, str] = {}
+    source_files = [path for path in inventory if path.endswith(".py")]
+    for relative in source_files:
+        parts = list(PurePosixPath(relative).parts)
+        if parts and parts[0] == "src":
+            parts.pop(0)
+        if parts and parts[-1].endswith(".py"):
+            parts[-1] = parts[-1][:-3]
+        if parts and parts[-1] == "__init__":
+            parts.pop()
+        if parts:
+            module_paths[".".join(parts)] = relative
+
+    graph: dict[str, list[str]] = {}
+    uncertain = False
+    for relative in source_files:
+        try:
+            tree = ast.parse((root / PurePosixPath(relative)).read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, SyntaxError):
+            uncertain = True
+            continue
+        dependencies: set[str] = set()
+        dynamic_imports = False
+        module = next((name for name, path in module_paths.items() if path == relative), "")
+        package = module.split(".") if PurePosixPath(relative).name == "__init__.py" else module.split(".")[:-1]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported = [item.name for item in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    prefix = package[:max(0, len(package) - node.level + 1)]
+                    base = ".".join((*prefix, base)) if base else ".".join(prefix)
+                imported = [base] if base else []
+                imported.extend(f"{base}.{item.name}" for item in node.names
+                                if item.name != "*")
+            else:
+                if isinstance(node, ast.Call) and (
+                        (isinstance(node.func, ast.Name)
+                         and node.func.id in {"__import__", "exec", "eval"})
+                        or (isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "import_module")):
+                    literal_module = (node.args[0].value if node.args
+                                      and isinstance(node.args[0], ast.Constant)
+                                      and isinstance(node.args[0].value, str)
+                                      else None)
+                    if literal_module in module_paths:
+                        dependencies.add(module_paths[literal_module])
+                    elif literal_module is None:
+                        dynamic_imports = True
+                continue
+            for name in imported:
+                if name in module_paths:
+                    dependencies.add(module_paths[name])
+        if dynamic_imports:
+            # Dynamic loading can hide edges; connect this node to all local
+            # modules so only tests depending on it widen when those modules change.
+            dependencies.update(module_paths.values())
+        graph[relative] = sorted(dependencies)
+    if any(not path.endswith(".py") for path in inventory if _is_test_path(path)):
+        uncertain = True
+    return graph, uncertain
+
+
 _TEST_STOPWORDS = {"add", "and", "the", "for", "with", "from", "when", "after",
                    "before", "existing", "requested", "project", "tests", "test",
                    "focused", "behavior", "criteria", "criterion", "verify", "verification",
@@ -800,7 +871,7 @@ _TEST_STOPWORDS = {"add", "and", "the", "for", "with", "from", "when", "after",
 
 
 def _task_validation_checks(checks: tuple[ValidationCheck, ...], task: dict,
-                            inventory: tuple[str, ...]) -> tuple[ValidationCheck, ...]:
+                            inventory: tuple[str, ...], *, root: Path | None = None) -> tuple[ValidationCheck, ...]:
     """Bind each task gate only to tests named by its deliverables or affected modules."""
     artifacts = task.get("artifact_checks", ())
     documentation_only = _documentation_only_task(task)
@@ -863,7 +934,35 @@ def _task_validation_checks(checks: tuple[ValidationCheck, ...], task: dict,
                     test_paths = [f"{test_root}/test_{criterion.replace('-', '_')}.py"
                                   for criterion in criterion_tokens]
     test_paths = list(dict.fromkeys(test_paths))[:8]
+    if test_paths:
+        from agentflow.validation.ati import AdaptiveTestIntelligence
+        dependency_graph, uncertain_graph = ({}, True) if root is None else _python_dependency_graph(
+            root, inventory)
+        changed_paths = list(dict.fromkeys(
+            [*artifact_paths, *(str(path) for path in task.get("paths", ()))]))
+        selected_by_ati = AdaptiveTestIntelligence.select_tests(
+            changed_paths, test_paths, uncertain=uncertain_graph or not changed_paths,
+            dependencies=dependency_graph)
+        selected_set = set(selected_by_ati)
+        # ATI may narrow execution only when every mandatory acceptance criterion
+        # remains covered by the narrowed set; otherwise keep the conservative set.
+        selected_criteria = {criterion for criterion, words in criterion_tokens.items()
+                             if words and any(words & set(re.findall(
+                                 r"[a-z0-9]+", Path(path).stem.casefold()))
+                                              for path in selected_set)}
+        if len(selected_criteria) == len(criterion_tokens):
+            test_paths = [path for path in test_paths if path in selected_set]
     selected: list[ValidationCheck] = []
+    dependency_paths = set(test_paths) | set(artifact_paths)
+    for raw_root in task.get("paths", ()):
+        normalized_root = PurePosixPath(str(raw_root).replace("\\", "/")).as_posix().rstrip("/")
+        if normalized_root and normalized_root != ".":
+            dependency_paths.update(path for path in inventory
+                                    if path == normalized_root
+                                    or path.startswith(normalized_root + "/"))
+    dependency_paths.update(path for path in inventory
+                            if PurePosixPath(path).name in {
+                                "pyproject.toml", "pytest.ini", "setup.cfg", "conftest.py"})
     for check in checks:
         if check.check_id == "python-pytest":
             if documentation_only:
@@ -883,7 +982,8 @@ def _task_validation_checks(checks: tuple[ValidationCheck, ...], task: dict,
                     continue
                 selected.append(replace(check, label="pytest " + ", ".join(test_paths),
                                         arguments=(*check.arguments, *test_paths),
-                                        criterion_ids=covered))
+                                        criterion_ids=covered,
+                                        dependency_paths=tuple(sorted(dependency_paths))))
             continue
         if check.check_id == "python-unittest":
             continue
@@ -891,7 +991,7 @@ def _task_validation_checks(checks: tuple[ValidationCheck, ...], task: dict,
         related = any(not package or path == package or path.startswith(package + "/")
                       for path in artifact_paths)
         if related and test_paths:
-            selected.append(check)
+            selected.append(replace(check, dependency_paths=tuple(sorted(dependency_paths))))
     return tuple(selected)
 
 
@@ -914,7 +1014,8 @@ def plan_toml_documents(data: dict, context: InitialPlanningContext) -> tuple[st
         command_id = f"verify-{task['id']}"
         criterion_ids = [item[0] for item in task["criteria"]]
         criteria_json = json.dumps(criterion_ids, separators=(",", ":"))
-        task_checks = _task_validation_checks(context.strategy.checks, task, context.inventory)
+        task_checks = _task_validation_checks(context.strategy.checks, task, context.inventory,
+                                              root=context.workspace)
         planned_tests = {}
         for check in task_checks:
             if check.check_id != "python-pytest":

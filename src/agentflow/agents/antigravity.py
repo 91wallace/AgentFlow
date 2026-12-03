@@ -150,6 +150,15 @@ class AntigravityAdapter:
             summary = "headless_permission_soft_denied"
         else:
             summary = "result.success"
+        raw_usage = terminal[0].get("usage")
+        usage_fields = {"input_tokens", "output_tokens", "total_tokens", "thinking_tokens",
+                        "cached_input_tokens", "cache_write_input_tokens", "cache_read_tokens",
+                        "cache_write_tokens"}
+        provider_usage = tuple(sorted((key, value) for key, value in raw_usage.items()
+                                      if key in usage_fields and type(value) is int and value >= 0)) \
+            if isinstance(raw_usage, dict) else ()
         return AgentResult("process_succeeded", summary,
                            effective_provider_id=metadata.get("provider_id") or "unknown",
-                           effective_model_id=effective_model, selection_status="confirmed" if requested_model else "unknown")
+                           effective_model_id=effective_model,
+                           selection_status="confirmed" if requested_model else "unknown",
+                           provider_token_usage=provider_usage)

@@ -86,6 +86,24 @@ def test_complete_maps_http_auth_and_rate_limit(monkeypatch):
         assert "secret" not in str(error.value)
 
 
+def test_usage_reports_cached_tokens_only_from_explicit_provider_usage(monkeypatch):
+    monkeypatch.setenv("GW_TEST_KEY", "secret")
+    body = json.dumps({"choices": [{"message": {"content": "done"},
+                                    "finish_reason": "stop"}],
+                       "usage": {"prompt_tokens": 100, "completion_tokens": 10,
+                                 "total_tokens": 110,
+                                 "prompt_tokens_details": {"cached_tokens": 64}}})
+    result = OpenAICompatibleProvider(opener=lambda *a, **k: Response(body)).complete(request())
+    assert result.usage.input_tokens == 100
+    assert result.usage.cached_input_tokens == 64
+    assert result.usage.output_tokens == 10
+
+    uncached = OpenAICompatibleProvider(opener=lambda *a, **k: Response(json.dumps({
+        "choices": [{"message": {"content": "done"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 10}}))).complete(request())
+    assert uncached.usage.cached_input_tokens is None
+
+
 def test_complete_maps_timeout_and_invalid_payload(monkeypatch):
     monkeypatch.setenv("GW_TEST_KEY", "secret")
     with pytest.raises(Exception) as timeout:
