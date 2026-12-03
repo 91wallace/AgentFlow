@@ -100,14 +100,18 @@ def supervisor_status(root, *, run_id=None, limits=None, now=None):
         if worker:
             heartbeat_age = _age(worker[3], now)
             process_alive = _pid_alive(worker[1], worker[2])
-            if not process_alive:
-                diagnoses.append({"kind": "worker_process_missing", "worker_id": worker[0],
-                                  "heartbeat_age_seconds": heartbeat_age,
-                                  "recovery": "launch will safely replace the stale worker and retain queued commands"})
-            elif heartbeat_age is not None and heartbeat_age > limits.heartbeat_seconds:
-                diagnoses.append({"kind": "heartbeat_late", "worker_id": worker[0],
-                                  "heartbeat_age_seconds": heartbeat_age,
-                                  "recovery": "observe; a delayed heartbeat alone does not prove worker failure"})
+            # PID zero is the durable marker written by the fenced, normal
+            # shutdown command. Only a recorded nonzero PID that has vanished
+            # indicates an interrupted Worker that needs recovery.
+            if worker[1]:
+                if not process_alive:
+                    diagnoses.append({"kind": "worker_process_missing", "worker_id": worker[0],
+                                      "heartbeat_age_seconds": heartbeat_age,
+                                      "recovery": "launch will safely replace the stale worker and retain queued commands"})
+                elif heartbeat_age is not None and heartbeat_age > limits.heartbeat_seconds:
+                    diagnoses.append({"kind": "heartbeat_late", "worker_id": worker[0],
+                                      "heartbeat_age_seconds": heartbeat_age,
+                                      "recovery": "observe; a delayed heartbeat alone does not prove worker failure"})
         has_commands = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_commands'").fetchone()
         has_authorized_runs = db.execute(
@@ -710,18 +714,18 @@ def launch(root: Path, argv: list[str], *, operation_id: str):
             command = [sys.executable, "-m", "agentflow.worker", "serve", str(root), worker_id]
             err_dir = root / ".agentflow" / "runs"
             err_dir.mkdir(parents=True, exist_ok=True)
-            err_handle = open(err_dir / f"{worker_id}.err.log", "a", encoding="utf-8")
-            options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                       "stderr": err_handle, "close_fds": True}
-            if os.name == "nt":
-                options["creationflags"] = (
-                    subprocess.DETACHED_PROCESS
-                    | subprocess.CREATE_NEW_PROCESS_GROUP
-                    | subprocess.CREATE_BREAKAWAY_FROM_JOB
-                )
-            else:
-                options["start_new_session"] = True
-            process = subprocess.Popen(command, **options)
+            with open(err_dir / f"{worker_id}.err.log", "a", encoding="utf-8") as err_handle:
+                options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                           "stderr": err_handle, "close_fds": True}
+                if os.name == "nt":
+                    options["creationflags"] = (
+                        subprocess.DETACHED_PROCESS
+                        | subprocess.CREATE_NEW_PROCESS_GROUP
+                        | subprocess.CREATE_BREAKAWAY_FROM_JOB
+                    )
+                else:
+                    options["start_new_session"] = True
+                process = subprocess.Popen(command, **options)
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 with closing(_connect(path)) as check:
@@ -807,6 +811,9 @@ def inspect(root, run_id=None):
                                          (apl_run[0], _identity(root))).fetchone()
             if row is None:
                 return None
+            # A start operation key is remapped to the immutable APL run ID
+            # above. Read its APL projection using that same resolved identity.
+            run_id = row[0]
             run = {"run_id": row[0], "state": row[1], "start_digest": row[2], "created_at": row[3], "updated_at": row[4]}
             try:
                 apl = db.execute("SELECT status,reason,jobs_started,attempts,consumed_seconds FROM apl_authorized_runs WHERE run_id=?", (run_id,)).fetchone()
@@ -881,6 +888,87 @@ def command(root, kind, run_id=None):
         db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) VALUES(?,?,?,?,?,?)",
                    (workspace_id, uuid.uuid4().hex, "cancel", payload, "queued", _now()))
     return {"run_id": run_id, "state": "cancel_queued"}
+
+
+def request_stop(root):
+    """Queue an orderly Worker exit only after its run and command queues are idle."""
+    root = Path(root).resolve(strict=True)
+    path, workspace_id = _db(root), _identity(root)
+    status = inspect(root)
+    if status is None or not status["active"]:
+        return {"state": "not_running"}
+    with _connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        worker = db.execute("SELECT worker_id,pid,process_marker FROM managed_workers "
+                            "WHERE workspace_id=?", (workspace_id,)).fetchone()
+        if not worker or worker[1] != status["pid"] or not _pid_alive(worker[1], worker[2]):
+            db.rollback()
+            raise WorkerError("worker_identity_changed")
+        queued = db.execute("SELECT command_id FROM worker_commands WHERE workspace_id=? "
+                            "AND kind='shutdown' AND state IN ('queued','running') "
+                            "LIMIT 1", (workspace_id,)).fetchone()
+        if queued:
+            db.commit()
+            return {"worker_id": worker[0], "state": "shutdown_queued", "reused": True}
+        pending = db.execute("SELECT kind FROM worker_commands WHERE workspace_id=? "
+                             "AND state IN ('queued','running')", (workspace_id,)).fetchone()
+        active_run = db.execute("SELECT state FROM managed_worker_runs WHERE workspace_id=? "
+                                "AND state IN ('queued','running','pause_requested','cancel_requested') "
+                                "LIMIT 1", (workspace_id,)).fetchone()
+        if pending or active_run:
+            db.rollback()
+            raise WorkerError("worker_shutdown_requires_idle_run_and_queue")
+        command_id = uuid.uuid4().hex
+        payload = json.dumps({"root": str(root), "workspace_id": workspace_id,
+                              "worker_id": worker[0], "pid": worker[1],
+                              "process_marker": worker[2]}, separators=(",", ":"))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+                   "VALUES(?,?,?,?,?,?)", (workspace_id, command_id, "shutdown", payload,
+                                            "queued", _now()))
+        db.commit()
+    return {"worker_id": worker[0], "state": "shutdown_queued", "command_id": command_id}
+
+
+def _process_shutdown_command(path, workspace_id, command_id, request):
+    """Fence shutdown to the idle worker instance that received the request."""
+    with _connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        worker = db.execute("SELECT worker_id,pid,process_marker FROM managed_workers "
+                            "WHERE workspace_id=?", (workspace_id,)).fetchone()
+        pending = db.execute("SELECT command_id FROM worker_commands WHERE workspace_id=? "
+                             "AND state IN ('queued','running') AND command_id!=? LIMIT 1",
+                             (workspace_id, command_id)).fetchone()
+        active_run = db.execute("SELECT run_id FROM managed_worker_runs WHERE workspace_id=? "
+                                "AND state IN ('queued','running','pause_requested','cancel_requested') "
+                                "LIMIT 1", (workspace_id,)).fetchone()
+        current_marker = _pid_marker(os.getpid())
+        valid_owner = (worker is not None and worker ==
+                       (request.get("worker_id"), os.getpid(), current_marker)
+                       and request.get("pid") == os.getpid()
+                       and request.get("process_marker") == current_marker)
+        if not valid_owner or pending or active_run:
+            reason = ("worker_shutdown_owner_mismatch" if not valid_owner else
+                      "worker_shutdown_pending_command" if pending else
+                      "worker_shutdown_active_run")
+            db.execute("UPDATE worker_commands SET state='failed',result_json=? WHERE command_id=? "
+                       "AND state='running'", (json.dumps({"error": reason}),
+                                                command_id))
+            db.commit()
+            return False
+        now = _now()
+        db.execute("UPDATE worker_commands SET state='completed',result_json=? WHERE command_id=? "
+                   "AND state='running'", (json.dumps({"state": "stopped"}), command_id))
+        db.execute("UPDATE managed_workers SET pid=0,process_marker=NULL,heartbeat_at=?,updated_at=? "
+                   "WHERE workspace_id=? AND worker_id=? AND pid=?",
+                   (now, now, workspace_id, worker[0], os.getpid()))
+        db.commit()
+    try:
+        from .observability import LiveEventBus
+        LiveEventBus(path).emit("workspace", "worker_stopped", worker_id=worker[0],
+                                payload={"command_id": command_id, "state": "stopped"})
+    except Exception:
+        pass
+    return True
 
 
 def _run_managed_command(path, command_id, kind, request):
@@ -1184,6 +1272,10 @@ def _serve(root, worker_id):
             if kind == "pause":
                 if not _process_pause_command(path, workspace_id, command_id, request["run_id"]):
                     time.sleep(0.2)
+                continue
+            if kind == "shutdown":
+                if _process_shutdown_command(path, workspace_id, command_id, request):
+                    return
                 continue
             if kind == "cancel":
                 _run_managed_command(path, command_id, kind, request)

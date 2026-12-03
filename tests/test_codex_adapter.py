@@ -154,8 +154,25 @@ def test_codex_0172_version_is_behaviorally_homologated_for_ephemeral_jsonl(
     assert "--sandbox" not in spec.arguments
 
 
+def test_codex_0173_version_is_behaviorally_homologated_for_inference_only_jsonl(
+        tmp_path, monkeypatch):
+    subject = adapter(tmp_path, monkeypatch, version="codex-cli 0.173.0",
+                      help_text=HELP + " --sandbox read-only")
+    availability = subject.discover()
+    assert availability.status == "available"
+    assert availability.version == "0.173.0"
+    assert availability.reason_code == "version_tested"
+    spec = subject.prepare(request(tmp_path, ExecutionPolicy(approval="never"),
+                                   session_mode="inference_only"))
+    assert spec.arguments[:3] == ("--ask-for-approval", "never", "exec")
+    assert "--sandbox" in spec.arguments and "read-only" in spec.arguments
+    assert "--ephemeral" in spec.arguments
+    assert spec.arguments[-1] == "-"
+    assert "experimental-unverified-version" not in spec.capabilities
+
+
 def test_unknown_newer_codex_version_stays_unhomologated(tmp_path, monkeypatch):
-    subject = adapter(tmp_path, monkeypatch, version="codex-cli 0.173.0")
+    subject = adapter(tmp_path, monkeypatch, version="codex-cli 0.174.0")
     availability = subject.discover()
     assert availability.status == "unknown"
     assert availability.reason_code == "version_not_homologated"

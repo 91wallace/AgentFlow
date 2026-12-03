@@ -13,7 +13,7 @@ from .contracts import (AgentAvailability, AgentCapabilities, AgentResult, Execu
                         normalize_execution_state)
 
 
-TESTED_VERSIONS = {"0.166.0", "0.169.0", "0.172.0"}
+TESTED_VERSIONS = {"0.166.0", "0.169.0", "0.172.0", "0.173.0"}
 
 
 class CodexAdapter:

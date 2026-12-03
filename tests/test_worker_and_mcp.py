@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -41,12 +43,109 @@ def _mcp_rpc(proc: subprocess.Popen, req_id: int, method: str, params: dict | No
     return json.loads(line)
 
 
+def _start_isolated_ssh_server(fixture_dir: Path, username: str):
+    """Start a test-owned loopback sshd with fixture-only host/client keys."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def server():
+        sshd, ssh, keygen = (shutil.which(name) for name in ("sshd", "ssh", "ssh-keygen"))
+        if not all((sshd, ssh, keygen)):
+            pytest.skip("OpenSSH test binaries are not installed")
+        ssh_dir = fixture_dir / "ssh-test"
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        client_key, host_key = ssh_dir / "client", ssh_dir / "host"
+        for key in (client_key, host_key):
+            subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                           check=True, capture_output=True, text=True, timeout=10)
+        authorized = ssh_dir / "authorized_keys"
+        authorized.write_text(client_key.with_suffix(".pub").read_text(encoding="utf-8"),
+                              encoding="utf-8")
+        known_hosts = ssh_dir / "known_hosts"
+        log_path = ssh_dir / "sshd.log"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        config = ssh_dir / "sshd_config"
+        posix = lambda path: str(path).replace("\\", "/")
+        config.write_text("\n".join((
+            f"Port {port}", "ListenAddress 127.0.0.1", f"HostKey {posix(host_key)}",
+            f"AuthorizedKeysFile {posix(authorized)}", "StrictModes no",
+            "PubkeyAuthentication yes", "PasswordAuthentication no",
+            f"AllowUsers {username}", "LogLevel ERROR", "Subsystem sftp internal-sftp", "",
+        )), encoding="utf-8")
+        with log_path.open("wb") as log_file:
+            process = subprocess.Popen(
+                [sshd, "-D", "-e", "-f", str(config)], stdin=subprocess.DEVNULL,
+                stdout=log_file, stderr=log_file,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise AssertionError(log_path.read_text(encoding="utf-8", errors="replace"))
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise AssertionError("isolated_sshd_start_timeout")
+            yield ssh, port, client_key, known_hosts
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+            assert process.returncode is not None
+            if ssh_dir.resolve().parent != fixture_dir.resolve():
+                raise AssertionError("ssh_fixture_path_escape")
+            shutil.rmtree(ssh_dir)
+
+    return server()
+
+
 def test_worker_schema_uses_dedicated_active_run_id_column(tmp_path):
     db_path = _init_workspace(tmp_path / "repo")
     with sqlite3.connect(db_path) as db:
         cols = [row[1] for row in db.execute("PRAGMA table_info(managed_workers)").fetchall()]
     assert "active_run_id" in cols
     assert "state_db" in cols
+
+
+def test_worker_shutdown_migration_preserves_existing_command_history(tmp_path):
+    from agentflow.state.sqlite import SQLiteStore
+    from agentflow.state.worker_schema import WORKER_SCHEMA
+
+    path = tmp_path / "state.sqlite3"
+    with SQLiteStore(path, execution=True, git=True, validation=True,
+                     agent_models=True, sdd=True, roles=True, review=True):
+        pass
+    with sqlite3.connect(path) as db:
+        now = "2026-12-02T00:00:00+00:00"
+        for statement in WORKER_SCHEMA:
+            db.execute(statement)
+        db.execute("INSERT INTO schema_migrations VALUES(10,?)", (now,))
+        db.execute("PRAGMA user_version=10")
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   ("workspace", "worker", str(path), None, str(tmp_path), "identity",
+                    1, "marker", now, now, now))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+                   "VALUES(?,?,?,?,?,?)",
+                   ("workspace", "prior-command", "start", "{}", "completed", now))
+
+    with SQLiteStore(path, execution=True, git=True, validation=True,
+                     agent_models=True, sdd=True, roles=True, review=True,
+                     workers=True) as store:
+        assert store.db.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert store.db.execute("SELECT kind,state FROM worker_commands "
+                                "WHERE command_id='prior-command'").fetchone() == ("start", "completed")
+        store.db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,created_at) "
+                         "VALUES(?,?,?,?,?,?)",
+                         ("workspace", "shutdown-command", "shutdown", "{}", "queued",
+                          "2026-12-02T00:01:00+00:00"))
 
 
 def test_worker_rejects_second_process_even_with_same_worker_id(tmp_path):
@@ -82,6 +181,25 @@ def test_supervisor_detects_ready_command_without_dispatch(tmp_path):
     assert report["state"] == "attention_required"
     assert {item["kind"] for item in report["diagnoses"]} == {
         "worker_process_missing", "command_ready_without_dispatch"}
+
+
+def test_supervisor_does_not_report_missing_worker_after_normal_shutdown(tmp_path):
+    root = tmp_path / "repo"
+    db_path = _init_workspace(root)
+    workspace_id = worker._identity(root)
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "worker-stopped", str(db_path), None, str(root), workspace_id,
+                    0, None, now, now, now))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,result_json,created_at) "
+                   "VALUES(?,?,?,?,?,?,?)",
+                   (workspace_id, "shutdown-complete", "shutdown", "{}", "completed",
+                    json.dumps({"state": "stopped"}), now))
+
+    report = worker.supervisor_status(root)
+    assert report["state"] == "healthy"
+    assert report["diagnoses"] == []
 
 
 def test_supervisor_does_not_call_a_slow_live_worker_stuck(tmp_path):
@@ -342,12 +460,301 @@ def test_worker_launch_idempotency_and_survives_client_exit(tmp_path):
     assert status["state_db"] == str(db_path)
     assert status["mapped_run_id"] == op_id
 
-    # Clean up detached worker process
-    pid = status["pid"]
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
-    else:
-        os.kill(pid, 9)
+    # Mark the synthetic queued operation terminal before requesting idle shutdown.
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE managed_worker_runs SET state='completed' WHERE run_id=?", (op_id,))
+        db.execute("UPDATE worker_commands SET state='completed' WHERE kind='start' AND workspace_id=?",
+                   (worker._identity(root),))
+    # Normal fixture cleanup uses the same fenced shutdown command as production.
+    worker.request_stop(root)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        current = worker.inspect(root)
+        if current is None or not current["active"]:
+            break
+        time.sleep(0.05)
+    assert current is None or not current["active"]
+
+
+def test_worker_recovery_requeues_only_proven_safe_interrupted_start(tmp_path):
+    root = tmp_path / "recovery-repo"
+    db_path = _init_workspace(root)
+    from agentflow.apl import SQLiteAuthorizedExecutionStore
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    workspace_id = worker._identity(root)
+    operation_id = "interrupted-safe-start"
+    command_id = "interrupted-safe-command"
+    now = worker._now()
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "dead-worker", str(db_path), operation_id, str(root),
+                    workspace_id, 99999999, "dead-marker", now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+                   (operation_id, workspace_id, "start-digest", "running", now, now))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,result_json,created_at) "
+                   "VALUES(?,?,?,?,?,?,?)",
+                   (workspace_id, command_id, "start", json.dumps({"operation_id": operation_id,
+                    "root": str(root), "workspace_id": workspace_id,
+                    "start_digest": "start-digest"}), "running", "{}", now))
+    worker._recover_interrupted_commands(root, "replacement-worker")
+    with sqlite3.connect(db_path) as db:
+        state, result = db.execute("SELECT state,result_json FROM worker_commands WHERE command_id=?",
+                                   (command_id,)).fetchone()
+        managed = db.execute("SELECT state FROM managed_worker_runs WHERE run_id=?",
+                             (operation_id,)).fetchone()[0]
+    assert state == "queued"
+    assert json.loads(result)["recovery_attempts"] == 1
+    assert managed == "running"
+
+
+def test_worker_recovery_replays_paused_boundary_resume_without_completed_task_dispatch(
+        tmp_path):
+    """A detached replacement Worker resumes APL only from a proven task boundary."""
+    from dataclasses import replace
+    from test_apl_authorized_execution import _grant, _snapshot
+    from agentflow.apl.authorized_execution import SQLiteAuthorizedExecutionStore
+    from agentflow.apl.failure_recovery import QualityResult
+    from agentflow.apl.contracts import ExecutionOutcome
+    from agentflow.apl.persistence import SQLiteCycleStore
+    from agentflow.state.sqlite import now as state_now
+
+    root = tmp_path / "paused-resume-recovery"
+    db_path = _init_workspace(root)
+    workspace_id = worker._identity(root)
+    snapshot = _snapshot()
+    grant = replace(_grant(snapshot), workspace_id=workspace_id,
+                    workspace_path=str(root.resolve()),
+                    workspace_identity_digest="sha256:" + "a" * 64)
+    cycles = SQLiteCycleStore(str(db_path))
+    cycles.create(snapshot)
+    runs = SQLiteAuthorizedExecutionStore(str(db_path))
+    run_id = runs.create(cycle_id=snapshot.cycle_id, grant=grant, snapshot=snapshot)
+
+    # Persist a genuinely completed first checkpoint before pausing the run.
+    first = snapshot.jobs[0]
+    checkpoint_time = state_now()
+    reservation = runs.reserve_next(run_id, first, grant=grant, now=checkpoint_time)
+    runs.mark_running(run_id, first.job_id, now=checkpoint_time)
+    accepted = ExecutionOutcome("succeeded", "first task accepted",
+        ({"passed": True, "checkpoint": "first"},), progress_key=reservation["operation_id"])
+    runs.record_outcome(run_id, first.job_id, accepted, validated=True,
+        elapsed_seconds=0.01, now=checkpoint_time, quality_result=QualityResult.PASS,
+        budget_currency=grant.budget_policy.currency)
+    runs.finish(run_id, status="blocked", reason="paused_at_task_boundary", now=checkpoint_time)
+
+    now = worker._now()
+    command_id = "interrupted-resume-command"
+    request = {"root": str(root.resolve()), "run_id": run_id}
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (workspace_id, "dead-paused-worker", str(db_path), run_id, str(root.resolve()),
+             workspace_id, 99999999, "dead-marker", now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+            (run_id, workspace_id, runs.load(run_id)["binding_digest"], "running", now, now))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,result_json,created_at) "
+                   "VALUES(?,?,?,?,?,?,?)",
+            (workspace_id, command_id, "resume", json.dumps(request), "running", "{}", now))
+
+    fixture_dir = root / ".agentflow" / "paused-resume-fixture"
+    fixture_dir.mkdir()
+    profile = fixture_dir / "profile"
+    for directory in (profile, fixture_dir / "appdata", fixture_dir / "localappdata"):
+        directory.mkdir(exist_ok=True)
+    import pickle
+    (fixture_dir / "apl-fixture.pkl").write_bytes(pickle.dumps((snapshot, grant)))
+    (fixture_dir / "sitecustomize.py").write_text(
+        "import os, pickle, sys\n"
+        "if os.environ.get('AGENTFLOW_PAUSED_RESUME_FIXTURE') == '1':\n"
+        " import agentflow.cli as cli\n"
+        " _original_main = cli.main\n"
+        " def _fixture_main(argv=None):\n"
+        "  args = list(sys.argv[1:] if argv is None else argv)\n"
+        "  if len(args) >= 4 and args[:2] == ['apl', 'run-resume']:\n"
+        "   from test_apl_authorized_execution import EvidenceValidator, GrantResolver, SyntheticExecutor\n"
+        "   from agentflow.apl.authorized_execution import AuthorizedExecutionController, SQLiteAuthorizedExecutionStore\n"
+        "   from agentflow.apl.persistence import SQLiteCycleStore\n"
+        "   root = os.path.abspath(args[args.index('--path') + 1])\n"
+        "   run_id = args[args.index('--run-id') + 1]\n"
+        "   db_path = os.path.join(root, '.agentflow', 'state.sqlite3')\n"
+        "   snapshot, grant = pickle.loads(open(os.environ['AGENTFLOW_PAUSED_RESUME_FIXTURE_DATA'], 'rb').read())\n"
+        "   cycles = SQLiteCycleStore(str(db_path))\n"
+        "   runs = SQLiteAuthorizedExecutionStore(str(db_path), initialize=False)\n"
+        "   runner = AuthorizedExecutionController(cycle_store=cycles, execution_store=runs, grant_resolver=GrantResolver(grant), executor=SyntheticExecutor(), evidence_validator=EvidenceValidator())\n"
+        "   result = runner.resume(run_id)\n"
+        "   return 0 if result['status'] == 'completed' else 1\n"
+        "  return _original_main(args)\n"
+        " cli.main = _fixture_main\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.update({
+        "PYTHONPATH": os.pathsep.join((str(fixture_dir),
+            str(Path(__file__).resolve().parents[1] / "src"),
+            str(Path(__file__).resolve().parent))),
+        "AGENTFLOW_PAUSED_RESUME_FIXTURE": "1",
+        "AGENTFLOW_PAUSED_RESUME_FIXTURE_DATA": str(fixture_dir / "apl-fixture.pkl"),
+        "HOME": str(profile), "USERPROFILE": str(profile),
+        "APPDATA": str(fixture_dir / "appdata"),
+        "LOCALAPPDATA": str(fixture_dir / "localappdata"),
+    })
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY",
+                "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_OPENAI_API_KEY"):
+        env.pop(key, None)
+
+    process = subprocess.Popen([sys.executable, "-m", "agentflow.worker", "serve",
+                                str(root), "replacement-paused-worker"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=env)
+    try:
+        deadline = time.monotonic() + 60
+        command_state = None
+        while time.monotonic() < deadline:
+            with sqlite3.connect(db_path) as db:
+                row = db.execute("SELECT state,result_json FROM worker_commands WHERE command_id=?",
+                                 (command_id,)).fetchone()
+            if row and row[0] in {"completed", "failed"}:
+                command_state = row[0]
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.1)
+        assert command_state == "completed", row
+        assert process.poll() is None
+    finally:
+        status = worker.inspect(root)
+        if status and status["active"]:
+            worker.request_stop(root)
+        try:
+            process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=5)
+        assert process.returncode == 0
+
+    state = runs.load(run_id)
+    assert state["status"] == "completed"
+    assert [(task["job_id"], task["status"], task["attempts"])
+            for task in state["tasks"]] == [("first", "completed", 1), ("second", "completed", 1)]
+    assert [task["job_id"] for task in state["tasks"] if task["attempts"] > 0] == ["first", "second"]
+    assert all(task["attempts"] == 1 for task in state["tasks"])
+    with sqlite3.connect(db_path) as db:
+        command, result_json = db.execute(
+            "SELECT state,result_json FROM worker_commands WHERE command_id=?",
+            (command_id,)).fetchone()
+        recovered_events = db.execute(
+            "SELECT COUNT(*) FROM live_execution_events WHERE event_type=? AND run_id=?",
+            ("worker_command_requeued_after_interruption", run_id)).fetchone()[0]
+    assert command == "completed"
+    assert json.loads(result_json)["exit_code"] == 0
+    assert recovered_events == 1
+
+
+def test_replacement_worker_recovers_safe_interrupted_start_and_dispatches_once(tmp_path):
+    from test_execution_roles import workspace as role_workspace, proposed as role_plan
+    from test_apl_initial_planning import create_context
+    from agentflow.apl.authorized_execution import SQLiteAuthorizedExecutionStore
+
+    root = role_workspace(tmp_path)
+    db_path = _init_workspace(root)
+    SQLiteAuthorizedExecutionStore(str(db_path))
+    objective = "Recover a safe interrupted synthetic operation"
+    plan = role_plan(create_context(root, objective))
+    operation_id = "recovery-e2e-operation"
+    command_id = "recovery-e2e-command"
+    workspace_id = worker._identity(root)
+    start_digest = __import__("hashlib").sha256(
+        json.dumps({"root": str(root.resolve()), "operation_id": operation_id},
+                   sort_keys=True).encode()).hexdigest()
+    argv = ["start", objective, "--path", str(root), "--operation-id", operation_id,
+            "--orchestrator-agent", "antigravity", "--executor-agent", "gemini",
+            "--reviewer-agent", "antigravity"]
+    now = worker._now()
+    request = {"root": str(root.resolve()), "argv": argv, "operation_id": operation_id,
+               "workspace_id": workspace_id, "start_digest": start_digest}
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO managed_workers VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (workspace_id, "dead-test-worker", str(db_path), operation_id,
+                    str(root.resolve()), workspace_id, 99999999, "dead-marker", now, now, now))
+        db.execute("INSERT INTO managed_worker_runs VALUES(?,?,?,?,?,?)",
+                   (operation_id, workspace_id, start_digest, "running", now, now))
+        db.execute("INSERT INTO worker_commands(workspace_id,command_id,kind,payload_json,state,result_json,created_at) "
+                   "VALUES(?,?,?,?,?,?,?)",
+                   (workspace_id, command_id, "start", json.dumps(request), "running", "{}", now))
+
+    fixture_dir = root / ".agentflow" / "worker-recovery-fixture"
+    fixture_dir.mkdir()
+    profile = fixture_dir / "profile"
+    for directory in (profile, fixture_dir / "appdata", fixture_dir / "localappdata",
+                      fixture_dir / "codex-home"):
+        directory.mkdir(exist_ok=True)
+    sitecustomize = fixture_dir / "sitecustomize.py"
+    sitecustomize.write_text(
+        "import json, os, sys\n"
+        "if os.environ.get('AGENTFLOW_SYNTHETIC_WORKER_RECOVERY') == '1':\n"
+        " import agentflow.agents.factory as factory\n"
+        " sys.path.insert(0, os.environ['AGENTFLOW_SYNTHETIC_TESTS'])\n"
+        " from test_execution_roles import fake_registry\n"
+        " factory.create_registry = lambda: fake_registry(\n"
+        "  json.loads(os.environ['AGENTFLOW_SYNTHETIC_PLAN']), [])\n",
+        encoding="utf-8")
+    env = os.environ.copy()
+    env.update({
+        "PYTHONPATH": os.pathsep.join((str(fixture_dir),
+            str(Path(__file__).resolve().parents[1] / "src"),
+            str(Path(__file__).resolve().parent))),
+        "AGENTFLOW_SYNTHETIC_WORKER_RECOVERY": "1",
+        "AGENTFLOW_SYNTHETIC_TESTS": str(Path(__file__).resolve().parent),
+        "AGENTFLOW_SYNTHETIC_PLAN": json.dumps(plan),
+        "HOME": str(profile), "USERPROFILE": str(profile),
+        "APPDATA": str(fixture_dir / "appdata"),
+        "LOCALAPPDATA": str(fixture_dir / "localappdata"),
+        "CODEX_HOME": str(fixture_dir / "codex-home"),
+    })
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY",
+                "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+                "AZURE_OPENAI_API_KEY"):
+        env.pop(key, None)
+
+    process = subprocess.Popen([sys.executable, "-m", "agentflow.worker", "serve",
+                                str(root), "replacement-test-worker"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=env)
+    try:
+        deadline = time.monotonic() + 60
+        command_state = "running"
+        while time.monotonic() < deadline:
+            with sqlite3.connect(db_path) as db:
+                row = db.execute("SELECT state,result_json FROM worker_commands WHERE command_id=?",
+                                 (command_id,)).fetchone()
+            if row and row[0] in {"completed", "failed"}:
+                command_state = row[0]
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.1)
+        assert command_state == "completed", row
+        assert process.poll() is None
+        run = SQLiteAuthorizedExecutionStore(str(db_path), initialize=False).run_for_contract(
+            SQLiteAuthorizedExecutionStore(str(db_path), initialize=False)
+            .local_contract_for_operation(operation_id)[0].contract_id)
+        assert run["status"] == "completed"
+        assert all(task["status"] == "completed" and task["attempts"] == 1
+                   for task in run["tasks"])
+        with sqlite3.connect(db_path) as db:
+            starts = db.execute("SELECT COUNT(*) FROM worker_commands WHERE workspace_id=? AND kind='start'",
+                                (workspace_id,)).fetchone()[0]
+            requeues = db.execute("SELECT COUNT(*) FROM live_execution_events WHERE event_type=? AND run_id=?",
+                                  ("worker_command_requeued_after_interruption", operation_id)).fetchone()[0]
+        assert starts == 1
+        assert requeues == 1
+    finally:
+        status = worker.inspect(root)
+        if status and status["active"]:
+            worker.request_stop(root)
+        try:
+            process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=5)
+        assert process.returncode == 0
 
 
 def test_worker_launch_initializes_operational_state_on_fresh_workspace(tmp_path, monkeypatch):
@@ -546,71 +953,211 @@ def test_late_pause_of_terminal_run_finishes_as_noop(tmp_path):
 
 
 def test_mcp_stdio_handoff_between_two_clients(tmp_path):
-    root = tmp_path / "repo"
+    from test_execution_roles import workspace as synthetic_workspace
+    from test_apl_initial_planning import proposed as synthetic_plan
+    from agentflow.apl.authorized_execution import SQLiteAuthorizedExecutionStore
+
+    objective = "Implement a synthetic MCP handoff feature"
+    root = synthetic_workspace(tmp_path)
     _init_workspace(root)
-
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-
-    # Client 1 connects over stdio
-    c1 = subprocess.Popen(
-        [sys.executable, "-c", "import sys; from agentflow.cli import main; raise SystemExit(main(sys.argv[1:]))", "mcp", "--path", str(root)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    fixture_plan = synthetic_plan(None)
+    fixture_plan["tasks"].extend([
+        {"id": "integration", "title": "Exercise integration behavior",
+         "description": "Run a dependent integration check.",
+         "depends_on": ["verification"], "paths": ["tests"],
+         "acceptance_criteria": [{"id": "integration-check", "description": "Integration check passes."}],
+         "artifact_checks": [{"criterion_id": "integration-check", "path": "tests/test_requested.py", "kind": "exists", "expected": ""}]},
+        {"id": "final-review", "title": "Confirm final result",
+         "description": "Validate the integrated result.",
+         "depends_on": ["integration"], "paths": ["src", "tests"],
+         "acceptance_criteria": [{"id": "final-check", "description": "Final acceptance evidence exists."}],
+         "artifact_checks": [{"criterion_id": "final-check", "path": "tests/test_requested.py", "kind": "exists", "expected": ""}]},
+    ])
+    fixture_dir = root / ".agentflow" / "synthetic-python"
+    fixture_dir.mkdir(parents=True)
+    tests_dir = Path(__file__).resolve().parent
+    source_dir = Path(__file__).resolve().parents[1] / "src"
+    sitecustomize = fixture_dir / "sitecustomize.py"
+    sitecustomize.write_text(
+        "import os, sys\n"
+        "if (os.environ.get('AGENTFLOW_SYNTHETIC_MCP_TEST') == '1'\n"
+        " and ((os.environ.get('AGENTFLOW_MANAGED_OPERATION') and sys.argv[0] == '-c')\n"
+        "      or sys.argv[0].replace('\\\\', '/').endswith('/agentflow/worker.py'))):\n"
+        " import agentflow.agents.factory as factory\n"
+        " def synthetic_registry():\n"
+        "  sys.path.insert(0, os.environ['AGENTFLOW_SYNTHETIC_TESTS'])\n"
+        "  from pathlib import Path\n"
+        "  from test_execution_roles import fake_registry\n"
+        "  from agentflow.apl.initial_planning import create_context\n"
+        "  root = Path(os.environ['AGENTFLOW_SYNTHETIC_WORKSPACE'])\n"
+        "  context = create_context(root, os.environ['AGENTFLOW_SYNTHETIC_OBJECTIVE'])\n"
+        "  from json import loads\n"
+        "  plan_data = loads(os.environ['AGENTFLOW_SYNTHETIC_PLAN'])\n"
+        "  return fake_registry(plan_data, [])\n"
+        " factory.create_registry = synthetic_registry\n",
+        encoding="utf-8",
     )
+    env = os.environ.copy()
+    profile = fixture_dir / "profile"
+    for directory in (profile, fixture_dir / "appdata", fixture_dir / "localappdata",
+                      fixture_dir / "codex-home"):
+        directory.mkdir(exist_ok=True)
+    env.update({
+        "PYTHONPATH": os.pathsep.join((str(fixture_dir), str(source_dir), str(tests_dir))),
+        # Git Review's provider CLI receives only the isolated worker PATH.
+        # Expose the fixture's Python executable explicitly so the reviewer
+        # can run commands inside its operational workspace.
+        "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ.get("PATH", ""))),
+        "AGENTFLOW_SYNTHETIC_MCP_TEST": "1",
+        "AGENTFLOW_SYNTHETIC_TESTS": str(tests_dir),
+        "AGENTFLOW_SYNTHETIC_WORKSPACE": str(root),
+        "AGENTFLOW_SYNTHETIC_OBJECTIVE": objective,
+        "AGENTFLOW_SYNTHETIC_PLAN": json.dumps(fixture_plan),
+        "HOME": str(profile), "USERPROFILE": str(profile),
+        "APPDATA": str(fixture_dir / "appdata"),
+        "LOCALAPPDATA": str(fixture_dir / "localappdata"),
+        "CODEX_HOME": str(fixture_dir / "codex-home"),
+    })
+    # The process tree is test-owned and uses only local synthetic adapters.
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY",
+                "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+                "AZURE_OPENAI_API_KEY"):
+        env.pop(key, None)
+
+    server = [sys.executable, "-c", "import sys; from agentflow.cli import main; raise SystemExit(main(sys.argv[1:]))",
+              "mcp", "--path", str(root)]
+    worker_pid = None
+    c1 = subprocess.Popen(server, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env)
     try:
         init_res = _mcp_rpc(c1, 1, "initialize", {})
         assert init_res["result"]["serverInfo"]["name"] == "agentflow"
-
         tools_res = _mcp_rpc(c1, 2, "tools/list", {})
         tool_names = {t["name"] for t in tools_res["result"]["tools"]}
         assert {"agentflow_start", "agentflow_status", "agentflow_pause",
                 "agentflow_resume", "agentflow_cancel", "agentflow_agents",
                 "agentflow_configure", "agentflow_tasks", "agentflow_results",
                 "agentflow_review", "agentflow_metrics", "agentflow_context"} <= tool_names
-
-        # Launch a run via Client 1
         start_res = _mcp_rpc(c1, 3, "tools/call", {
             "name": "agentflow_start",
-            "arguments": {"objective": "Test objective", "operation_id": "mcp-op-1"},
+            "arguments": {"objective": objective, "operation_id": "mcp-op-1",
+                          "orchestrator_agent": "antigravity",
+                          "executor_agent": "gemini", "reviewer_agent": "antigravity"},
         })
+        assert "error" not in start_res, start_res
         start_data = start_res["result"]["structuredContent"]
         assert start_data["detached"] is True
         worker_pid = worker.inspect(root, "mcp-op-1")["pid"]
+        # SSH is owned by this fixture, authenticates with an ephemeral key, and
+        # reads the same persisted Worker state before closing the SSH session.
+        with _start_isolated_ssh_server(fixture_dir, env["USERNAME"]) as (ssh, port, key, known_hosts):
+            remote = "cmd /c " + subprocess.list2cmdline([
+                sys.executable, "-m", "agentflow", "worker", "status", "--path", str(root)])
+            ssh_status = subprocess.run([
+                ssh, "-p", str(port), "-i", str(key), "-o", "IdentitiesOnly=yes",
+                "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known_hosts}",
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+                f"{env['USERNAME']}@127.0.0.1", remote],
+                env=env, capture_output=True, text=True, timeout=12)
+            assert ssh_status.returncode == 0, ssh_status.stderr
+            ssh_observation = json.loads(ssh_status.stdout)
+            assert ssh_observation["active"] is True
+            assert ssh_observation["pid"] == worker_pid
     finally:
         if c1.stdin:
             c1.stdin.close()
         c1.wait(timeout=5)
 
-    # Client 1 is now closed; worker must still be alive
-    time.sleep(0.2)
-    mid_status = worker.inspect(root, "mcp-op-1")
-    assert mid_status is not None
-    assert mid_status["active"] is True
-    assert mid_status["pid"] == worker_pid
-
-    # Client 2 connects over stdio and queries the same persisted execution
-    c2 = subprocess.Popen(
-        [sys.executable, "-c", "import sys; from agentflow.cli import main; raise SystemExit(main(sys.argv[1:]))", "mcp", "--path", str(root)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-    )
+    # Client 1 exits normally; its worker continues the authorized APL run.
+    c2 = subprocess.Popen(server, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env)
     try:
         _mcp_rpc(c2, 1, "initialize", {})
-        status_res = _mcp_rpc(c2, 2, "tools/call", {
-            "name": "agentflow_status",
-            "arguments": {"operation_id": "mcp-op-1"},
-        })
-        status_data = status_res["result"]["structuredContent"]
+        run_id = None
+        status_data = None
+        deadline = time.monotonic() + 60
+        request_id = 2
+        while time.monotonic() < deadline:
+            status_res = _mcp_rpc(c2, request_id, "tools/call", {
+                "name": "agentflow_status",
+                "arguments": {"operation_id": "mcp-op-1"},
+            })
+            request_id += 1
+            status_data = status_res["result"]["structuredContent"]
+            current_run = (status_data.get("run") or {}).get("run_id")
+            apl = (status_data.get("run") or {}).get("apl") or {}
+            if current_run and current_run != "mcp-op-1" and apl.get("status") in {
+                    "completed", "blocked", "failed", "cancelled"}:
+                run_id = current_run
+                break
+            time.sleep(0.1)
+        assert run_id is not None, status_data
         assert status_data["active"] is True
         assert status_data["pid"] == worker_pid
-        assert status_data["run"]["run_id"] == "mcp-op-1"
+        assert status_data["run"]["run_id"] == run_id
+        assert status_data["run"]["apl"]["status"] == "completed"
+
+        apl_store = SQLiteAuthorizedExecutionStore(str(root / ".agentflow" / "state.sqlite3"),
+                                                   initialize=False)
+        persisted = apl_store.load(run_id)
+        contract, contract_state = apl_store.load_local_contract(persisted["grant_id"])
+        assert contract_state == "completed"
+        assert contract.authorization.authorization_mode == "local_execution_contract"
+        assert set(contract.authorization.allowed_operations) == {
+            f"job:{task['job_id']}" for task in persisted["tasks"]}
+        before_attempts = sum(task["attempts"] for task in persisted["tasks"])
+        assert before_attempts == len(persisted["tasks"])
+
+        tasks_res = _mcp_rpc(c2, request_id, "tools/call", {
+            "name": "agentflow_tasks", "arguments": {"run_id": run_id},
+        })
+        mcp_tasks = tasks_res["result"]["structuredContent"]
+        assert mcp_tasks["run_id"] == run_id
+        assert len(persisted["tasks"]) == 4
+        assert [task["status"] for task in mcp_tasks["tasks"]] == ["completed"] * 4
+        assert sum(task["attempts"] for task in mcp_tasks["tasks"]) == before_attempts
+        after = apl_store.load(run_id)
+        assert sum(task["attempts"] for task in after["tasks"]) == before_attempts
+        workspace_id = worker._identity(root)
+        with sqlite3.connect(root / ".agentflow" / "state.sqlite3") as db:
+            starts = db.execute("SELECT COUNT(*) FROM worker_commands "
+                                "WHERE workspace_id=? AND kind='start'", (workspace_id,)).fetchone()[0]
+        assert starts == 1
+
+        cli_status = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; from agentflow.cli import main; raise SystemExit(main(sys.argv[1:]))",
+             "apl", "run-status", "--path", str(root), "--run-id", run_id],
+            cwd=root, env=env, capture_output=True, text=True, timeout=15)
+        assert cli_status.returncode == 0, cli_status.stderr
+        cli_run = json.loads(cli_status.stdout)
+        assert cli_run["run_id"] == run_id
+        assert cli_run["status"] == "completed"
+        assert [task["status"] for task in cli_run["tasks"]] == ["completed"] * 4
+        assert cli_run["attempts"] == before_attempts
     finally:
         if c2.stdin:
             c2.stdin.close()
         c2.wait(timeout=5)
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(worker_pid), "/F"], capture_output=True)
-        else:
-            os.kill(worker_pid, 9)
+        if worker_pid is not None:
+            stop_deadline = time.monotonic() + 10
+            while True:
+                try:
+                    stop = worker.request_stop(root)
+                    break
+                except worker.WorkerError as exc:
+                    if (str(exc) != "worker_shutdown_requires_idle_run_and_queue"
+                            or time.monotonic() >= stop_deadline):
+                        raise
+                    time.sleep(0.05)
+            assert stop["state"] == "shutdown_queued"
+            stop_deadline = time.monotonic() + 5
+            while time.monotonic() < stop_deadline:
+                stopped = worker.inspect(root)
+                if stopped is None or not stopped["active"]:
+                    break
+                time.sleep(0.05)
+            assert stopped is None or not stopped["active"]
 
 
 def test_watchdog_queues_one_resume_for_recoverable_missing_artifact_gate(tmp_path, monkeypatch):

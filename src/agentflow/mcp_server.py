@@ -101,7 +101,9 @@ def _call(root: Path, name: str, arguments: dict):
                 capture_output=True, text=True,
             )
             return {"exit_code": completed.returncode, "result": completed.stdout[:65536]}
-        command.append("--managed")
+        # This handler already calls worker.launch directly. Passing --managed
+        # would make the queued CLI recursively enqueue itself and then report
+        # the idempotent reuse as if the APL operation had run.
         return worker.launch(root, command, operation_id=operation)
     run_id = arguments.get("run_id") or arguments.get("operation_id")
     if name == "agentflow_status":

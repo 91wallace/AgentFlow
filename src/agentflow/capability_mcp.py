@@ -16,6 +16,8 @@ from .capability_router import CapabilitySession, MCPBeforeCallError, MCPAfterCa
 class UnknownMCPOutcome(RuntimeError):
     """The server may have executed the tool; automatic replay is unsafe."""
 
+    outcome_unknown = True
+
 
 def _digest(value: Any) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
